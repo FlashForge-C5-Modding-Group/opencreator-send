@@ -61,6 +61,9 @@ class Fake(http.server.BaseHTTPRequestHandler):
         elif parts.path == "/printer/objects/query":
             names = [urllib.parse.unquote(p) for p in parts.query.split("&")]
             self._reply({"status": {n: s["objects"][n] for n in names if n in s["objects"]}})
+        elif parts.path == "/server/files/metadata":
+            name = urllib.parse.parse_qs(parts.query)["filename"][0]
+            self._reply({}) if name in s.get("files", []) else self._reply("no file", 404)
         elif parts.path == "/machine/timelapse/settings":
             self._reply(s["timelapse"]) if s["timelapse"] else self._reply("none", 404)
         else:
@@ -83,6 +86,9 @@ class Fake(http.server.BaseHTTPRequestHandler):
                         other["map"] = target["map"]
                 target["map"] = [m.group(2)]
             self._reply("ok")
+        elif parts.path == "/server/job_queue/job":
+            s["queued"].append(urllib.parse.parse_qs(parts.query)["filenames"][0])
+            self._reply({})
         elif parts.path == "/machine/timelapse/settings":
             s["timelapse_posts"].append(parts.query)
             self._reply({})
@@ -266,6 +272,24 @@ def check_session(url):
     Fake.state["objects"]["print_stats"]["state"] = "standby"
     session._work({"action": "apply", "mapping": {"1": "lane2", "2": "lane3"}, "options": {}})
     assert session.done.is_set() and session.result == "continue"
+    # sending unchanged is always allowed, and is queued during a print
+    for state, queued in (("standby", False), ("printing", True), ("paused", True)):
+        Fake.state["objects"]["print_stats"]["state"] = state
+        session = send.SetupSession(send.Moonraker(url), send.read_job(path), path)
+        session.window = Window()
+        session._work({"action": "skip"})
+        assert session.done.is_set() and session.result == "continue" and session.queue is queued, state
+    session = send.SetupSession(send.Moonraker("http://127.0.0.1:9"), send.read_job(path), path)
+    session._work({"action": "skip"})
+    assert session.result == "continue" and not session.queue  # unreachable
+    Fake.state["objects"]["print_stats"]["state"] = "standby"
+    client = send.Moonraker(url)
+    Fake.state["files"] = []
+    Fake.state["queued"] = []
+    assert not send.queue_when_uploaded(client, "a b.gcode", wait_s=0.2, poll_s=0.05)
+    Fake.state["files"] = ["a b.gcode"]
+    assert send.queue_when_uploaded(client, "a b.gcode", wait_s=1, poll_s=0.05)
+    assert Fake.state["queued"] == ["a b.gcode"]
     session = send.SetupSession(send.Moonraker(url), send.read_job(path), path)
     session.on_message({"action": "cancel"})
     assert session.done.is_set() and session.result == "cancel"

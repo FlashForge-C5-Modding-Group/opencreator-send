@@ -357,6 +357,12 @@ class Moonraker:
         except SetupError:
             return None
 
+    def file_metadata(self, name):
+        return self._call("/server/files/metadata?filename=" + urllib.parse.quote(name))
+
+    def queue_job(self, name):
+        self._call("/server/job_queue/job?filenames=" + urllib.parse.quote(name), {})
+
     def enable_timelapse(self):
         self._call("/machine/timelapse/settings?enabled=True&mode=layermacro", {})
 
@@ -401,10 +407,32 @@ class Moonraker:
         }
 
 
+def is_printing(snap):
+    return snap["state"] in BUSY_STATES or snap["busy"]
+
+
+def queue_when_uploaded(client, filename, wait_s=600, poll_s=2):
+    """Moonraker only queues uploads itself with queue_gcode_uploads on, which would
+    also stop ordinary sends from starting. So the plugin queues this one file."""
+    name = str(filename).replace("\\", "/").lstrip("/")
+    deadline = time.monotonic() + wait_s
+    while time.monotonic() < deadline:
+        try:
+            client.file_metadata(name)
+            client.queue_job(name)
+            log("queued " + name)
+            return True
+        except SetupError as error:
+            log("waiting to queue %s: %s" % (name, error))
+        time.sleep(poll_s)
+    log("gave up queueing " + name)
+    return False
+
+
 def blocked_reason(snap):
     if snap["klippy"] != "ready":
         return "Klipper isn't ready."
-    if snap["state"] in BUSY_STATES or snap["busy"]:
+    if is_printing(snap):
         return "The printer is busy."
     if snap["afc_error"]:
         return "AFC has an error. Clear it on the printer first."
@@ -558,6 +586,7 @@ def view_state(snap, job):
     return {
         "kind": "state",
         "blocked": blocked_reason(snap),
+        "printing": is_printing(snap),
         "state": snap["state"],
         "afc": snap["afc"],
         "bypass": snap["bypass"],
@@ -620,6 +649,8 @@ function drawMap(){const table=$('map');table.textContent='';for(const t of job.
 function choose(tool,lane){if(!view.share)for(const k in mapping)if(k!=tool&&mapping[k]==lane)mapping[k]=mapping[tool];mapping[tool]=lane;draw()}
 function draw(){if(!view)return;$('mapbox').hidden=!view.afc||view.bypass||!job.tools.length;if(!$('mapbox').hidden)drawMap();
  const bad=problems(),warn=warnings(),m=$('message');m.textContent='';if(bad.length)m.append(text('div',bad.join(' '),'bad'));if(warn.length)m.append(text('div',warn.join(' '),'warn'));
+ if(view.printing)m.append(text('div','The printer is printing. This file will be sent unchanged and added to the print queue.','warn'));
+ $('skip').textContent=view.printing?'Add to queue':'Send unchanged';
  $('apply').disabled=busy||bad.length>0;for(const id of ['refresh','auto','cancel','skip'])$(id).disabled=busy;
  $('auto').hidden=$('mapbox').hidden}
 function load(state){view=state;mapping=Object.assign({},state.mapping);
@@ -632,7 +663,7 @@ function options(){const out={buildplate_check:$('buildplate_check').checked};do
 window.orca.onMessage(d=>{busy=false;if(d.kind=='state')load(d);else if(d.kind=='mapping'){mapping=d.mapping;draw()}
  else if(d.kind=='error'){if(!view){$('status').textContent='';}$('message').textContent='';$('message').append(text('div',d.message,'bad'));$('apply').disabled=!view;for(const id of ['refresh','auto','cancel','skip'])$(id).disabled=false}});
 $('refresh').onclick=()=>{busy=true;draw();send({action:'read'})};$('auto').onclick=()=>{send({action:'auto'})};
-$('cancel').onclick=()=>send({action:'cancel'});$('skip').onclick=()=>send({action:'skip'});
+$('cancel').onclick=()=>send({action:'cancel'});$('skip').onclick=()=>{busy=true;draw();send({action:'skip'})};
 $('apply').onclick=()=>{busy=true;draw();send({action:'apply',mapping,options:options(),timelapse:view.timelapse?$('timelapse').checked:null})};
 send({action:'read'});
 </script></body></html>"""
@@ -683,6 +714,7 @@ class SetupSession:
         self.result = "cancel"
         self.working = threading.Lock()
         self.last_snapshot = None
+        self.queue = False
 
     def post(self, payload):
         if self.window is not None and not self.done.is_set():
@@ -696,12 +728,10 @@ class SetupSession:
         action = message.get("action") if isinstance(message, dict) else None
         if action == "cancel":
             self.finish("cancel")
-        elif action == "skip":
-            self.finish("continue")
         elif action == "auto":
             if self.last_snapshot:
                 self.post({"kind": "mapping", "mapping": auto_mapping(self.last_snapshot, self.job["tools"])})
-        elif action in ("read", "apply"):
+        elif action in ("read", "apply", "skip"):
             threading.Thread(target=self._work, args=(message,), daemon=True).start()
 
     def _work(self, message):
@@ -711,6 +741,12 @@ class SetupSession:
             if message["action"] == "read":
                 self.last_snapshot = self.client.snapshot()
                 self.post(view_state(self.last_snapshot, self.job))
+            elif message["action"] == "skip":
+                try:
+                    self.queue = is_printing(self.client.snapshot())
+                except SetupError as error:  # can't tell: an ordinary send still goes
+                    log("couldn't read the printer for the queue: %s" % error)
+                self.finish("continue")
             else:
                 apply_setup(self.client, self.job, self.path, message)
                 self.finish("continue")
@@ -773,6 +809,8 @@ if orca is not None:
             log("window closed: " + session.result)
             if session.result == "cancel":
                 return orca.ExecutionResult.failure(orca.PluginResult.RecoverableError, "Send cancelled.")
+            if session.queue and ctx.output_name:
+                threading.Thread(target=queue_when_uploaded, args=(session.client, ctx.output_name), daemon=True).start()
             return orca.ExecutionResult.success("Print setup done.")
 
     @orca.plugin
