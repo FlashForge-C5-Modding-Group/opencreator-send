@@ -9,7 +9,7 @@ It needs OrcaSlicer 2.5 or newer, with plugins.
 | Section | What it changes | How long it lasts |
 | --- | --- | --- |
 | **Filament to lane** | Which AFC lane feeds each tool the print uses, with `SET_MAP`. Shows each lane's filament, warns on another material and blocks on an empty lane. **Auto match** picks by material, then colour | Stays on the printer, like the printer screen's mapping |
-| **This print only** | Flow calibration, purge, purge line, bed leveling, host pressure advance (when the printer has it) and the build plate check, as [`C5_PRINT_START` parameters](https://opencreator.readthedocs.io/en/latest/toggle-features/#for-one-print-only). The boxes start at the printer's switches | This print. The switches aren't touched |
+| **This print only** | Flow calibration, purge, purge line, purge line for every tool, bed leveling, host pressure advance (when the printer has it) and the build plate check, as [`C5_PRINT_START` parameters](https://opencreator.readthedocs.io/en/latest/toggle-features/#for-one-print-only). The boxes start at the printer's switches | This print. The switches aren't touched |
 | **Timelapse** | Adds `TIMELAPSE_TAKE_FRAME` at each layer change in this file, or removes it | This print. If the printer's timelapse is off or not in layer mode, ticking it turns that on, and that stays |
 
 **Apply & send** changes the printer first and the file last, so a failure leaves the file as Orca made it. It's refused while the printer is printing, paused or running a macro, or when AFC has an error. **Send unchanged** skips setup, and works during a print. Queueing is Moonraker's own: with `queue_gcode_uploads: True` under `[file_manager]`, an **Upload and Print** that can't start joins its job queue, and the window tells you when that will happen. With `automatic_transition` off under `[job_queue]`, start the next job from Fluidd or Mainsail. **Cancel send** stops the send.
@@ -18,7 +18,8 @@ File exports and other printers' profiles don't open the window. If the window c
 
 ## Install
 
-1. Copy `opencreator_send.py` to `orca_plugins/opencreator_send/` in Orca's data folder (Help > Show Configuration Folder), then restart Orca and enable it under File > Plugins.
+1. Copy `opencreator_send_any.py` to `orca_plugins/opencreator_send/` in Orca's data folder (Help > Show Configuration Folder), then restart Orca and enable it under File > Plugins.
+   The `_any` ending is the target OS suffix Orca Cloud asks for: the plugin is plain Python and runs on every OS.
 2. In your Creator 5 print preset, add **OpenCreator Send** to the slicing pipeline plugin setting (`slicing_pipeline_plugin`), under Others.
 3. Set the printer's connection to your Moonraker address. Orca asks for network and thread permission on first use.
 4. Turn off **Use 3MF instead of G-code** under Printer settings > Basic information, and keep **Use printer agents instead of print hosts** off in Preferences. The window only opens on Orca's plain G-code upload; with Use 3MF on, the plugin says so and the print is sent unchanged.

@@ -39,7 +39,7 @@ orca.host = types.SimpleNamespace(ui=types.SimpleNamespace(
     WINDOW_MODAL=1, create_window=lambda **kwargs: Window(action["value"], **kwargs)))
 sys.modules["orca"] = orca
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-import opencreator_send as send
+import opencreator_send_any as send
 
 send.OpenCreatorSendPlugin().register_capabilities()
 assert registered == [send.OpenCreatorSend]
