@@ -110,11 +110,17 @@ def start_command(header, footer=""):
             chamber = float(match.group(2))
     if hotend is None:
         hotend = preheat
-    if hotend is None:
-        raise SetupError("No hotend temperature found near the start of the G-code.")
     material_header = header
     if len(header) >= WINDOW_BYTES and not header.endswith(("\n", "\r")):
         material_header = header.rpartition("\n")[0]
+    # Fall back to Orca's per-filament first-layer nozzle temperatures in the
+    # footer instead of erroring when there's no M104/M109 in the start G-code.
+    if hotend is None:
+        temps = _slot_list(r"nozzle_temperature_initial_layer", footer, material_header)
+        if tool < len(temps) and temps[tool] > 0:
+            hotend = temps[tool]
+    if hotend is None:
+        raise SetupError("No hotend temperature found near the start of the G-code.")
     materials = ()
     for source in (footer, material_header):
         found = None
