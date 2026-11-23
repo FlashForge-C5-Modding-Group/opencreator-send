@@ -57,6 +57,42 @@ def log(message):
         pass
 
 
+# --- remembered preferences (per printer)
+
+
+class Prefs:
+    """Remembers the last-used timelapse and option switches per printer address,
+    in opencreator_send.prefs.json next to the plugin. Last send wins."""
+    def __init__(self, address):
+        self.address = address or ""
+        self.path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                 "opencreator_send.prefs.json")
+        self.data = {}
+        try:
+            with open(self.path, encoding="utf-8") as stream:
+                self.data = json.load(stream).get(self.address, {})
+        except (OSError, ValueError):
+            self.data = {}
+
+    def get(self, key, default=None):
+        return self.data.get(key, default)
+
+    def save(self, **values):
+        self.data.update(values)
+        try:
+            existing = {}
+            with open(self.path, encoding="utf-8") as stream:
+                existing = json.load(stream)
+        except (OSError, ValueError):
+            pass
+        existing[self.address] = self.data
+        try:
+            with open(self.path, "w", encoding="utf-8") as stream:
+                json.dump(existing, stream, indent=1)
+        except OSError:
+            pass
+
+
 # --- the file
 
 
@@ -578,8 +614,24 @@ def apply_setup(client, job, path, request):
             os.remove(prepared)
 
 
-def view_state(snap, job):
+def view_state(snap, job, prefs=None):
     settings = snap["timelapse"]
+    saved_options = (prefs.get("options") if prefs else {}) or {}
+    options = []
+    for switch, _, label in OPTIONS:
+        if switch in snap["switches"]:
+            on = saved_options.get(switch, snap["switches"][switch])
+            options.append({"id": switch, "label": label, "on": bool(on)})
+    timelapse_state = None
+    if settings is not None:
+        on = bool(job["has_frames"] and settings.get("enabled"))
+        if prefs and prefs.get("timelapse") is not None:
+            on = bool(prefs.get("timelapse"))
+        timelapse_state = {
+            "on": on,
+            "enabled": bool(settings.get("enabled")),
+            "mode": settings.get("mode") or "",
+        }
     return {
         "kind": "state",
         "blocked": blocked_reason(snap),
@@ -591,13 +643,8 @@ def view_state(snap, job):
         "share": snap["share"],
         "lanes": snap["lanes"],
         "mapping": current_mapping(snap, job["tools"]),
-        "options": [{"id": switch, "label": label, "on": snap["switches"][switch]}
-                    for switch, _, label in OPTIONS if switch in snap["switches"]],
-        "timelapse": None if settings is None else {
-            "on": bool(job["has_frames"] and settings.get("enabled")),
-            "enabled": bool(settings.get("enabled")),
-            "mode": settings.get("mode") or "",
-        },
+        "options": options,
+        "timelapse": timelapse_state,
     }
 
 
@@ -605,37 +652,42 @@ def view_state(snap, job):
 
 PAGE = r"""<!doctype html><html><head><meta charset="utf-8"><style>
 *{box-sizing:border-box}
-body{margin:0;padding:18px;font:14px system-ui,sans-serif;background:var(--orca-bg,#fff);color:var(--orca-fg,#222)}
-h1{font-size:18px;margin:0 0 2px;overflow-wrap:anywhere;font-weight:600}
-h2{font-size:11px;margin:18px 0 8px;opacity:.65;letter-spacing:.06em;text-transform:uppercase;font-weight:600}
-.top{display:flex;gap:14px;align-items:center}
-.top img{width:80px;height:80px;object-fit:contain;border-radius:6px;border:1px solid #0001}
-.dim{opacity:.68;font-size:12px}
-.card{border:1px solid #0001;border-radius:8px;padding:12px 14px;margin-top:10px;background:color-mix(in srgb,currentColor 3%,transparent)}
+body{margin:0;padding:0;font:14px system-ui,sans-serif;background:var(--orca-bg,#fff);color:var(--orca-fg,#222);display:flex;flex-direction:column;min-height:100vh}
+.wrap{padding:18px 18px 8px;flex:1}
+h1{font-size:19px;margin:0 0 3px;overflow-wrap:anywhere;font-weight:600;letter-spacing:-.01em}
+h2{font-size:11px;margin:0 0 10px;opacity:.6;letter-spacing:.07em;text-transform:uppercase;font-weight:600}
+.top{display:flex;gap:16px;align-items:center;margin-bottom:6px}
+.top img{width:84px;height:84px;object-fit:contain;border-radius:8px;border:1px solid #0001}
+.dim{opacity:.66;font-size:12px;line-height:1.5}
+.card{border:1px solid #0001;border-radius:10px;padding:14px 16px;margin-top:14px;background:color-mix(in srgb,currentColor 3%,transparent)}
 table{width:100%;border-collapse:collapse}
-td{padding:6px 6px;vertical-align:middle}
+td{padding:7px 6px;vertical-align:middle}
 tr+tr td{border-top:1px solid #0001}
-.dot{display:inline-block;width:14px;height:14px;border-radius:50%;border:1px solid #8888;vertical-align:-2px;margin-right:4px}
-select{width:100%;padding:5px 6px;background:var(--orca-bg,#fff);color:inherit;border:1px solid #0002;border-radius:4px}
-label{display:block;padding:4px 0;cursor:pointer}
-label input{vertical-align:-2px;margin-right:5px}
-.warn{color:#b86e00}.bad{color:#d03030}#message{min-height:20px;margin-top:12px;font-size:13px;line-height:1.5}
+.dot{display:inline-block;width:14px;height:14px;border-radius:50%;border:1px solid #8888;vertical-align:-2px;margin-right:5px}
+select{width:100%;padding:6px 8px;background:var(--orca-bg,#fff);color:inherit;border:1px solid #0002;border-radius:5px;font-size:13px}
+label{display:flex;align-items:center;gap:7px;padding:5px 0;cursor:pointer;font-size:13px}
+label input{vertical-align:-1px}
+.pill{display:inline-block;padding:2px 9px;border-radius:20px;font-size:11px;font-weight:600;margin-top:6px;background:color-mix(in srgb,var(--orca-accent,#2a7) 18%,transparent);color:var(--orca-accent,#2a7)}
+.warn{color:#b86e00}.bad{color:#d03030}#message{min-height:20px;margin-top:12px;font-size:13px;line-height:1.55}
 #status{font-weight:500}
-.feet{display:flex;gap:8px;margin-top:16px;justify-content:flex-end;flex-wrap:wrap}
+.feet{display:flex;gap:8px;padding:12px 18px;justify-content:flex-end;flex-wrap:wrap;border-top:1px solid #0001;background:color-mix(in srgb,currentColor 2%,transparent);position:sticky;bottom:0}
 .feet .gap{flex:1}
-button{padding:7px 14px;cursor:pointer;border:1px solid #0002;border-radius:5px;background:var(--orca-bg,#fff);color:inherit;font-size:13px}
+button{padding:8px 15px;cursor:pointer;border:1px solid #0002;border-radius:6px;background:var(--orca-bg,#fff);color:inherit;font-size:13px;font-weight:500}
 button.main{background:var(--orca-accent,#2a7);color:#fff;border:0}
 button.main:disabled{opacity:.45}
 button:disabled{opacity:.5;cursor:default}
-button:not(:disabled):hover{filter:brightness(1.08)}
+button:not(:disabled):hover{filter:brightness(1.07)}
 .toolname{font-weight:500}
+.grams{opacity:.6;font-size:12px}
 </style></head><body>
-<div class="top"><img id="thumb" hidden alt=""><div><h1 id="name"></h1><div class="dim" id="facts"></div><div class="dim" id="status">Reading the printer...</div></div></div>
+<div class="wrap">
+<div class="top"><img id="thumb" hidden alt=""><div><h1 id="name"></h1><div class="dim" id="facts"></div><div class="pill" id="status">Reading the printer...</div></div></div>
 <div id="mapbox" class="card" hidden><h2>Filament to lane</h2><table id="map"></table></div>
 <div class="card"><h2>This print only</h2><div id="options"></div>
 <label id="plate"><input type="checkbox" id="buildplate_check" checked> Build plate check</label>
 <label id="tl" hidden><input type="checkbox" id="timelapse"> Timelapse <span class="dim" id="tlnote"></span></label></div>
 <div id="message"></div>
+</div>
 <div class="feet"><button id="refresh">Refresh</button><button id="auto">Auto match</button><span class="gap"></span>
 <button id="cancel">Cancel send</button><button id="skip">Send unchanged</button><button id="apply" class="main" disabled>Apply &amp; send</button></div>
 <script>
@@ -653,7 +705,8 @@ function problems(){const out=[];if(!view)return ['-'];if(view.blocked)out.push(
 function warnings(){const out=[];if(!view||!view.afc||view.bypass)return out;for(const t of job.tools){const l=view.lanes.find(x=>x.name==mapping[t.tool]);
  if(l&&l.material&&t.material&&l.material.replace(/\W/g,'').toUpperCase()!=t.material.replace(/\W/g,'').toUpperCase())out.push('T'+t.tool+' was sliced for '+t.material+', '+l.name+' has '+l.material+'.')}return out}
 function drawMap(){const table=$('map');table.textContent='';for(const t of job.tools){const r=table.insertRow();
- const a=r.insertCell();a.className='toolname';a.append(dot(t.colour),' T'+t.tool+' '+t.material);r.insertCell().textContent=t.grams?t.grams.toFixed(1)+' g':'';
+ const a=r.insertCell();a.className='toolname';a.append(dot(t.colour),' T'+t.tool+' '+t.material);
+ const g=r.insertCell();g.className='grams';g.textContent=t.grams?t.grams.toFixed(1)+' g':'';
  r.insertCell().textContent='to';const c=r.insertCell();const s=document.createElement('select');
  for(const l of view.lanes){const o=document.createElement('option');o.value=l.name;o.textContent=l.name+' ('+l.extruder+') '+(l.filled?l.material||'unset':'empty');s.append(o)}
  s.value=mapping[t.tool]||'';s.onchange=()=>choose(t.tool,s.value);c.append(s);
@@ -725,6 +778,7 @@ class SetupSession:
         self.result = "cancel"
         self.working = threading.Lock()
         self.last_snapshot = None
+        self.prefs = Prefs(client.base)
 
     def post(self, payload):
         if self.window is not None and not self.done.is_set():
@@ -752,9 +806,11 @@ class SetupSession:
         try:
             if message["action"] == "read":
                 self.last_snapshot = self.client.snapshot()
-                self.post(view_state(self.last_snapshot, self.job))
+                self.post(view_state(self.last_snapshot, self.job, self.prefs))
             else:
                 apply_setup(self.client, self.job, self.path, message)
+                self.prefs.save(timelapse=message.get("timelapse"),
+                                options=message.get("options") or {})
                 self.finish("continue")
         except (SetupError, OSError, ValueError, KeyError, TypeError) as error:
             self.post({"kind": "error", "message": str(error)})
