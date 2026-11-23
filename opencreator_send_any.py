@@ -426,9 +426,9 @@ def is_printing(snap):
 
 def blocked_reason(snap):
     if snap["klippy"] != "ready":
-        return "Klipper isn't ready."
+        return "Klipper isn't ready. Wait for it to connect, or restart it on the printer."
     if is_printing(snap):
-        return "The printer is busy."
+        return "The printer is busy. Send this file once the current print finishes."
     if snap["afc_error"]:
         return "AFC has an error. Clear it on the printer first."
     return ""
@@ -489,6 +489,8 @@ def plan_mapping(snap, tools, mapping):
     lanes = {lane["name"]: lane for lane in snap["lanes"]}
     errors = []
     chosen = {}
+    if not any(lane["filled"] for lane in snap["lanes"]):
+        errors.append("No filament is loaded in any lane. Load a lane on the printer first.")
     for tool in tools:
         name = mapping.get(str(tool["tool"]))
         if name not in lanes:
@@ -603,22 +605,36 @@ def view_state(snap, job):
 
 PAGE = r"""<!doctype html><html><head><meta charset="utf-8"><style>
 *{box-sizing:border-box}
-body{margin:0;padding:16px;font:14px system-ui,sans-serif;background:var(--orca-bg,#fff);color:var(--orca-fg,#222)}
-h1{font-size:17px;margin:0 0 2px;overflow-wrap:anywhere}h2{font-size:13px;margin:16px 0 6px;opacity:.75}
-.top{display:flex;gap:12px;align-items:center}.top img{width:72px;height:72px;object-fit:contain}
-.dim{opacity:.7;font-size:12px}table{width:100%;border-collapse:collapse}td{padding:4px 6px}
-.dot{display:inline-block;width:14px;height:14px;border-radius:50%;border:1px solid #8888;vertical-align:-2px}
-select{width:100%;padding:4px;background:var(--orca-bg,#fff);color:inherit}
-label{display:block;padding:3px 0}.warn{color:#c77700}.bad{color:#d03030}#message{min-height:20px;margin-top:10px}
-.feet{display:flex;gap:8px;margin-top:10px;justify-content:flex-end;flex-wrap:wrap}.feet .gap{flex:1}
-button{padding:6px 12px;cursor:pointer}button.main{background:var(--orca-accent,#2a7);color:#fff;border:0;border-radius:3px}
+body{margin:0;padding:18px;font:14px system-ui,sans-serif;background:var(--orca-bg,#fff);color:var(--orca-fg,#222)}
+h1{font-size:18px;margin:0 0 2px;overflow-wrap:anywhere;font-weight:600}
+h2{font-size:11px;margin:18px 0 8px;opacity:.65;letter-spacing:.06em;text-transform:uppercase;font-weight:600}
+.top{display:flex;gap:14px;align-items:center}
+.top img{width:80px;height:80px;object-fit:contain;border-radius:6px;border:1px solid #0001}
+.dim{opacity:.68;font-size:12px}
+.card{border:1px solid #0001;border-radius:8px;padding:12px 14px;margin-top:10px;background:color-mix(in srgb,currentColor 3%,transparent)}
+table{width:100%;border-collapse:collapse}
+td{padding:6px 6px;vertical-align:middle}
+tr+tr td{border-top:1px solid #0001}
+.dot{display:inline-block;width:14px;height:14px;border-radius:50%;border:1px solid #8888;vertical-align:-2px;margin-right:4px}
+select{width:100%;padding:5px 6px;background:var(--orca-bg,#fff);color:inherit;border:1px solid #0002;border-radius:4px}
+label{display:block;padding:4px 0;cursor:pointer}
+label input{vertical-align:-2px;margin-right:5px}
+.warn{color:#b86e00}.bad{color:#d03030}#message{min-height:20px;margin-top:12px;font-size:13px;line-height:1.5}
+#status{font-weight:500}
+.feet{display:flex;gap:8px;margin-top:16px;justify-content:flex-end;flex-wrap:wrap}
+.feet .gap{flex:1}
+button{padding:7px 14px;cursor:pointer;border:1px solid #0002;border-radius:5px;background:var(--orca-bg,#fff);color:inherit;font-size:13px}
+button.main{background:var(--orca-accent,#2a7);color:#fff;border:0}
+button.main:disabled{opacity:.45}
 button:disabled{opacity:.5;cursor:default}
+button:not(:disabled):hover{filter:brightness(1.08)}
+.toolname{font-weight:500}
 </style></head><body>
 <div class="top"><img id="thumb" hidden alt=""><div><h1 id="name"></h1><div class="dim" id="facts"></div><div class="dim" id="status">Reading the printer...</div></div></div>
-<div id="mapbox" hidden><h2>FILAMENT TO LANE</h2><table id="map"></table></div>
-<h2>THIS PRINT ONLY</h2><div id="options"></div>
+<div id="mapbox" class="card" hidden><h2>Filament to lane</h2><table id="map"></table></div>
+<div class="card"><h2>This print only</h2><div id="options"></div>
 <label id="plate"><input type="checkbox" id="buildplate_check" checked> Build plate check</label>
-<label id="tl" hidden><input type="checkbox" id="timelapse"> Timelapse <span class="dim" id="tlnote"></span></label>
+<label id="tl" hidden><input type="checkbox" id="timelapse"> Timelapse <span class="dim" id="tlnote"></span></label></div>
 <div id="message"></div>
 <div class="feet"><button id="refresh">Refresh</button><button id="auto">Auto match</button><span class="gap"></span>
 <button id="cancel">Cancel send</button><button id="skip">Send unchanged</button><button id="apply" class="main" disabled>Apply &amp; send</button></div>
@@ -637,7 +653,7 @@ function problems(){const out=[];if(!view)return ['-'];if(view.blocked)out.push(
 function warnings(){const out=[];if(!view||!view.afc||view.bypass)return out;for(const t of job.tools){const l=view.lanes.find(x=>x.name==mapping[t.tool]);
  if(l&&l.material&&t.material&&l.material.replace(/\W/g,'').toUpperCase()!=t.material.replace(/\W/g,'').toUpperCase())out.push('T'+t.tool+' was sliced for '+t.material+', '+l.name+' has '+l.material+'.')}return out}
 function drawMap(){const table=$('map');table.textContent='';for(const t of job.tools){const r=table.insertRow();
- const a=r.insertCell();a.append(dot(t.colour),' T'+t.tool+' '+t.material);r.insertCell().textContent=t.grams?t.grams.toFixed(1)+' g':'';
+ const a=r.insertCell();a.className='toolname';a.append(dot(t.colour),' T'+t.tool+' '+t.material);r.insertCell().textContent=t.grams?t.grams.toFixed(1)+' g':'';
  r.insertCell().textContent='to';const c=r.insertCell();const s=document.createElement('select');
  for(const l of view.lanes){const o=document.createElement('option');o.value=l.name;o.textContent=l.name+' ('+l.extruder+') '+(l.filled?l.material||'unset':'empty');s.append(o)}
  s.value=mapping[t.tool]||'';s.onchange=()=>choose(t.tool,s.value);c.append(s);
