@@ -6,7 +6,7 @@
 # name = "OpenCreator Send"
 # description = "Print setup for the Creator 5 / 5 Pro on OpenCreator CFW: map filaments to AFC lanes and set print start options and timelapse for one print."
 # author = "OpenCreator"
-# version = "0.1.0"
+# version = "0.3.0"
 # ///
 import json
 import os
@@ -29,6 +29,9 @@ WINDOW_BYTES = 65536  # how much of each end of a file the firmware reads
 TOOL_COUNT = 4
 FRAME_COMMAND = "TIMELAPSE_TAKE_FRAME"
 NOTE = "; OpenCreator Send: options for this print"
+# Kalico's creator5_poop line: notower bucket purge grams after each tool change
+POOP_LINE = re.compile(r"^[ \t]*;?[ \t]*poop[ \t]*=[ \t]*([0-9]*\.?[0-9]+)?[ \t]*$", re.I | re.M)
+POOP_GRAMS = 2.0
 # switch, C5_PRINT_START parameter, label
 OPTIONS = (
     ("flow_calibration", "FLOW_CALIBRATION", "Flow calibration"),
@@ -144,17 +147,19 @@ def start_command(header, footer=""):
         match = re.match(r"^M(141|191)\b.*?\bS\s*([0-9.]+)", line, re.I)
         if match and chamber is None and float(match.group(2)) > 0:
             chamber = float(match.group(2))
-    if hotend is None:
-        hotend = preheat
     material_header = header
     if len(header) >= WINDOW_BYTES and not header.endswith(("\n", "\r")):
         material_header = header.rpartition("\n")[0]
-    # Fall back to Orca's per-filament first-layer nozzle temperatures in the
-    # footer instead of erroring when there's no M104/M109 in the start G-code.
+    used = _slot_list(r"filament used \[mm\]", footer, material_header)
+    tools = [index for index, value in enumerate(used[:TOOL_COUNT]) if value > 0]
+    if not tool_seen and tools:
+        tool = tools[0]
+    temps = _slot_list(r"nozzle_temperature_initial_layer", footer, material_header)
     if hotend is None:
-        temps = _slot_list(r"nozzle_temperature_initial_layer", footer, material_header)
-        if tool < len(temps) and temps[tool] > 0:
-            hotend = temps[tool]
+        hotend = preheat
+    # Orca's per-filament first-layer nozzle temperature when the start G-code has no M104/M109
+    if hotend is None and tool < len(temps) and temps[tool] > 0:
+        hotend = temps[tool]
     if hotend is None:
         raise SetupError("No hotend temperature found near the start of the G-code.")
     materials = ()
@@ -177,11 +182,8 @@ def start_command(header, footer=""):
             if re.fullmatch(r"[A-Za-z0-9+_./-]+", value):
                 material = value.upper()
         command += " MATERIAL%d=%s" % (index, material)
-    used = _slot_list(r"filament used \[mm\]", footer, material_header)
-    tools = [index for index, value in enumerate(used[:TOOL_COUNT]) if value > 0]
     if tools:
         command += " USED_TOOLS=%s" % ",".join(map(str, tools))
-    temps = _slot_list(r"nozzle_temperature_initial_layer", footer, material_header)
     for index in tools:
         if index != tool and index < len(temps) and temps[index] > 0:
             command += " HOTEND%d=%g" % (index, temps[index])
@@ -196,13 +198,87 @@ def start_command(header, footer=""):
                        if index < len(temps) and (index >= len(active) or active[index] > 0)] or [0.0])
     if chamber > 0:
         command += " CHAMBER=%g" % chamber
+    poop = file_poop(header, footer)
+    if poop is not None:
+        for name, value in notower_parameters(poop, tools or [tool], footer, material_header).items():
+            command += " %s=%g" % (name, value)
     return command
+
+
+def file_poop(*sources):
+    """Grams from the first 'poop=<grams>' line, 2 without a number, None without the
+    line or for 0, like creator5_poop in Kalico's virtual_sdcard.py."""
+    for source in sources:
+        match = POOP_LINE.search(source)
+        if match:
+            grams = float(match.group(1)) if match.group(1) else POOP_GRAMS
+            return grams if grams > 0 else None
+    return None
+
+
+def notower_parameters(grams, tools, *sources):
+    """The DENSITY<n>=... POOP=<grams> tail of C5_PRINT_START for a notower print."""
+    density = _slot_list(r"filament_density", *sources)
+    parameters = {"DENSITY%d" % index: density[index] for index in tools
+                  if index < len(density) and density[index] > 0}
+    parameters["POOP"] = grams
+    return parameters
+
+
+def notower_grams(job, requested):
+    """Validated purge grams when notower is ticked on a multi-tool print, else None."""
+    if not requested or not requested.get("on") or len(job["tools"]) < 2:
+        return None
+    try:
+        grams = round(float(requested.get("grams")), 2)
+    except (TypeError, ValueError):
+        grams = 0.0
+    if not 0 < grams <= 100:  # also keeps %g out of exponent form, which Kalico can't read
+        raise SetupError("Notower purge must be more than 0 and at most 100 g.")
+    return grams
+
+
+def job_temperatures(command, tools):
+    """Current bed/chamber/nozzle values from the generated start command."""
+    def parameter(name, default=0.0):
+        match = re.search(r"(?:^|\s)" + name + r"=([0-9.]+)(?:\s|$)", command, re.I)
+        return float(match.group(1)) if match else default
+    shared = parameter("HOTEND")
+    return {
+        "bed": parameter("BED"),
+        "chamber": parameter("CHAMBER"),
+        "hotends": {str(tool["tool"]): parameter("HOTEND%d" % tool["tool"], shared)
+                    for tool in tools},
+    }
+
+
+def temperature_overrides(job, requested):
+    """Validate window values and return only temperatures that actually changed."""
+    if not requested:
+        return {}
+    current = job["temperatures"]
+    overrides = {}
+    for name, maximum in (("bed", 120), ("chamber", 100)):
+        value = float(requested.get(name, current[name]))
+        if not 0 <= value <= maximum:
+            raise SetupError("%s temperature must be between 0 and %d C." % (name.capitalize(), maximum))
+        if value != current[name]:
+            overrides[name.upper()] = value
+    hotends = requested.get("hotends") or {}
+    for tool in job["tools"]:
+        key = str(tool["tool"])
+        value = float(hotends.get(key, current["hotends"][key]))
+        if not 50 <= value <= 320:
+            raise SetupError("Nozzle temperature for T%d must be between 50 and 320 C." % tool["tool"])
+        if value != current["hotends"][key]:
+            overrides["HOTEND%d" % tool["tool"]] = value
+    return overrides
 
 
 def with_parameters(command, overrides):
     for name, value in overrides.items():
         command = re.sub(r"\s+" + name + r"=\S+", "", command, flags=re.I)
-        command += " %s=%d" % (name, value)
+        command += " %s=%s" % (name, ("%g" % value) if isinstance(value, (int, float)) else value)
     return command
 
 
@@ -285,9 +361,13 @@ def read_job(path, name=""):
         "colour": colours[i] if i < len(colours) else "",
         "grams": _number(grams, i),
     } for i in used if i < TOOL_COUNT]
+    header, footer = read_ends(path)
+    explicit = re.search(r"^\s*(C5_PRINT_START\b[^\r\n]*)", header, re.I | re.M)
+    command = explicit.group(1) if explicit else start_command(header, footer)
     return {
         "name": name or os.path.basename(path),
         "tools": tools,
+        "temperatures": job_temperatures(command, tools),
         "time": stats.get("estimated printing time (normal mode)") or stats.get("model printing time") or "",
         "thumbnail": thumbnail,
         "has_frames": has_frames,
@@ -295,27 +375,42 @@ def read_job(path, name=""):
     }
 
 
-def rewrite_job(source, target, overrides, timelapse):
+def rewrite_job(source, target, overrides, timelapse, poop=None):
     """Copies source to target with the print's start options, adding (timelapse True)
-    or removing (False) the layer frames. None leaves frames as they are."""
+    or removing (False) the layer frames. None leaves frames as they are. With poop
+    grams, a '; poop=<grams>' line goes on top, replacing any the file had."""
     header, footer = read_ends(source)
     explicit = re.search(r"^\s*C5_PRINT_START\b", header, re.I | re.M) is not None
-    prefix = None
+    prefix = ""
+    start_overrides = dict(overrides)
+    if poop is not None:
+        poop_line = "; poop=%g" % poop
+        prefix = poop_line + "\n"
+        old_lines = re.compile(POOP_LINE.pattern + r"\n?", re.I | re.M)
+        footer = old_lines.sub("", footer)
+        header = (prefix + old_lines.sub("", header))[:WINDOW_BYTES]
+        if explicit:  # the firmware reads the poop line only for the command it generates
+            used = _slot_list(r"filament used \[mm\]", footer, header)
+            tools = [index for index, value in enumerate(used[:TOOL_COUNT]) if value > 0]
+            start_overrides.update(notower_parameters(poop, tools, footer, header))
     if overrides and not explicit:
-        prefix = NOTE + "\n" + with_parameters(start_command(header, footer), overrides) + "\n"
+        prefix += NOTE + "\n" + with_parameters(start_command(header, footer), overrides) + "\n"
     mark = None
     if timelapse:
         mark = b";LAYER_CHANGE" if re.search(rb"^;\s*LAYER_CHANGE\s*$", _all_marks(source), re.M) else b"; CHANGE_LAYER"
-    edit_start = bool(overrides and explicit)
+    edit_start = bool(start_overrides and explicit)
+    old_poop = re.compile(POOP_LINE.pattern.encode(), re.I) if poop is not None else None
     with open(source, "rb") as reader, open(target, "wb") as writer:
         if prefix:
             writer.write(prefix.encode())
         for line in reader:
             stripped = line.strip()
+            if old_poop and old_poop.match(line.rstrip(b"\r\n")):
+                continue
             if edit_start and re.match(rb"^C5_PRINT_START\b", stripped, re.I):
                 edit_start = False
                 ending = line[len(line.rstrip(b"\r\n")):]
-                line = with_parameters(stripped.decode("utf-8", "replace"), overrides).encode() + ending
+                line = with_parameters(stripped.decode("utf-8", "replace"), start_overrides).encode() + ending
             elif timelapse is False and stripped.split(b";", 1)[0].strip().upper() == FRAME_COMMAND.encode():
                 continue
             elif mark and re.sub(rb"\s", b"", stripped) == re.sub(rb"\s", b"", mark):
@@ -447,6 +542,7 @@ class Moonraker:
             "afc": afc is not None,
             "afc_error": bool(afc and afc.get("error_state")),
             "bypass": bool(afc and afc.get("bypass_state")),
+            "chamber": "heater_generic chamber_heater" in objects,
             "share": bool(afc and afc.get("multiple_tool_mapping")),
             "lanes": lanes,
             "switches": {switch: float((status.get(obj) or {}).get("value", 0)) >= 0.5
@@ -583,6 +679,8 @@ def apply_setup(client, job, path, request):
     if errors:
         raise SetupError(" ".join(errors))
     overrides = job_overrides(snap, request.get("options") or {})
+    overrides.update(temperature_overrides(job, request.get("temperatures")))
+    poop = notower_grams(job, request.get("notower"))
     wanted = request.get("timelapse")
     timelapse = None
     settings = snap["timelapse"]
@@ -595,10 +693,10 @@ def apply_setup(client, job, path, request):
             timelapse = False
     prepared = None
     try:
-        if overrides or timelapse is not None:
+        if overrides or timelapse is not None or poop is not None:
             handle, prepared = tempfile.mkstemp(suffix=".gcode", dir=os.path.dirname(path) or None)
             os.close(handle)
-            rewrite_job(path, prepared, overrides, timelapse)
+            rewrite_job(path, prepared, overrides, timelapse, poop)
         if settings is not None and wanted and not (settings.get("enabled") and settings.get("mode") == "layermacro"):
             client.enable_timelapse()
         client.script(lines)
@@ -632,6 +730,25 @@ def view_state(snap, job, prefs=None):
             "enabled": bool(settings.get("enabled")),
             "mode": settings.get("mode") or "",
         }
+    mapping = current_mapping(snap, job["tools"])
+    saved_mapping = (prefs.get("mapping") if prefs else {}) or {}
+    available = {lane["name"] for lane in snap["lanes"]}
+    for tool in job["tools"]:
+        key = str(tool["tool"])
+        if saved_mapping.get(key) in available:
+            mapping[key] = saved_mapping[key]
+    temperatures = job.get("temperatures", {"bed": 0.0, "chamber": 0.0, "hotends": {}})
+    saved_temperatures = (prefs.get("temperatures") if prefs else {}) or {}
+    for name in ("bed", "chamber"):
+        if name in saved_temperatures:
+            temperatures[name] = saved_temperatures[name]
+    for key, value in (saved_temperatures.get("hotends") or {}).items():
+        if key in temperatures["hotends"]:
+            temperatures["hotends"][key] = value
+    notower = None
+    if len(job["tools"]) > 1:  # only a tool change has something to purge
+        saved_notower = (prefs.get("notower") if prefs else {}) or {}
+        notower = {"on": bool(saved_notower.get("on")), "grams": saved_notower.get("grams") or POOP_GRAMS}
     return {
         "kind": "state",
         "blocked": blocked_reason(snap),
@@ -640,11 +757,14 @@ def view_state(snap, job, prefs=None):
         "state": snap["state"],
         "afc": snap["afc"],
         "bypass": snap["bypass"],
+        "chamber": snap["chamber"],
         "share": snap["share"],
         "lanes": snap["lanes"],
-        "mapping": current_mapping(snap, job["tools"]),
+        "mapping": mapping,
+        "temperatures": temperatures,
         "options": options,
         "timelapse": timelapse_state,
+        "notower": notower,
     }
 
 
@@ -652,39 +772,48 @@ def view_state(snap, job, prefs=None):
 
 PAGE = r"""<!doctype html><html><head><meta charset="utf-8"><style>
 *{box-sizing:border-box}
-body{margin:0;padding:0;font:14px system-ui,sans-serif;background:var(--orca-bg,#fff);color:var(--orca-fg,#222);display:flex;flex-direction:column;min-height:100vh}
-.wrap{padding:18px 18px 8px;flex:1}
-h1{font-size:19px;margin:0 0 3px;overflow-wrap:anywhere;font-weight:600;letter-spacing:-.01em}
-h2{font-size:11px;margin:0 0 10px;opacity:.6;letter-spacing:.07em;text-transform:uppercase;font-weight:600}
-.top{display:flex;gap:16px;align-items:center;margin-bottom:6px}
-.top img{width:84px;height:84px;object-fit:contain;border-radius:8px;border:1px solid #0001}
-.dim{opacity:.66;font-size:12px;line-height:1.5}
-.card{border:1px solid #0001;border-radius:10px;padding:14px 16px;margin-top:14px;background:color-mix(in srgb,currentColor 3%,transparent)}
-table{width:100%;border-collapse:collapse}
-td{padding:7px 6px;vertical-align:middle}
-tr+tr td{border-top:1px solid #0001}
-.dot{display:inline-block;width:14px;height:14px;border-radius:50%;border:1px solid #8888;vertical-align:-2px;margin-right:5px}
-select{width:100%;padding:6px 8px;background:var(--orca-bg,#fff);color:inherit;border:1px solid #0002;border-radius:5px;font-size:13px}
-label{display:flex;align-items:center;gap:7px;padding:5px 0;cursor:pointer;font-size:13px}
-label input{vertical-align:-1px}
-.pill{display:inline-block;padding:2px 9px;border-radius:20px;font-size:11px;font-weight:600;margin-top:6px;background:color-mix(in srgb,var(--orca-accent,#2a7) 18%,transparent);color:var(--orca-accent,#2a7)}
-.warn{color:#b86e00}.bad{color:#d03030}#message{min-height:20px;margin-top:12px;font-size:13px;line-height:1.55}
-#status{font-weight:500}
-.feet{display:flex;gap:8px;padding:12px 18px;justify-content:flex-end;flex-wrap:wrap;border-top:1px solid #0001;background:color-mix(in srgb,currentColor 2%,transparent);position:sticky;bottom:0}
-.feet .gap{flex:1}
-button{padding:8px 15px;cursor:pointer;border:1px solid #0002;border-radius:6px;background:var(--orca-bg,#fff);color:inherit;font-size:13px;font-weight:500}
-button.main{background:var(--orca-accent,#2a7);color:#fff;border:0}
-button.main:disabled{opacity:.45}
-button:disabled{opacity:.5;cursor:default}
-button:not(:disabled):hover{filter:brightness(1.07)}
-.toolname{font-weight:500}
-.grams{opacity:.6;font-size:12px}
+body{margin:0;padding:0;font:14px/1.45 Inter,ui-sans-serif,system-ui,-apple-system,Segoe UI,sans-serif;background:var(--orca-bg,#f2f5fa);color:var(--orca-fg,#202938);display:flex;flex-direction:column;min-height:100vh}
+body:before{content:"";position:fixed;inset:0;z-index:-1;pointer-events:none;background:radial-gradient(circle at 8% 0%,color-mix(in srgb,var(--orca-accent,#5865e8) 16%,transparent),transparent 36%),radial-gradient(circle at 100% 30%,color-mix(in srgb,#20b8a6 12%,transparent),transparent 34%)}
+.wrap{width:min(1080px,100%);margin:0 auto;padding:24px 20px 12px;flex:1}
+h1{font-size:25px;line-height:1.15;margin:0 0 6px;overflow-wrap:anywhere;font-weight:750;letter-spacing:-.035em}
+h2{font-size:11px;margin:0;opacity:.58;letter-spacing:.11em;text-transform:uppercase;font-weight:750}
+.hero{display:flex;gap:20px;align-items:center;padding:22px;border:1px solid color-mix(in srgb,var(--orca-accent,#5865e8) 18%,transparent);border-radius:20px;background:linear-gradient(135deg,color-mix(in srgb,var(--orca-accent,#5865e8) 13%,transparent),color-mix(in srgb,currentColor 3%,transparent));box-shadow:0 14px 38px #18213a12}
+.hero-art{flex:0 0 auto;display:grid;place-items:center;width:106px;height:106px;border-radius:18px;color:var(--orca-accent,#5865e8);background:color-mix(in srgb,var(--orca-accent,#5865e8) 10%,transparent)}
+.hero-art svg{width:76px;height:76px}.hero img{width:106px;height:106px;object-fit:contain;border-radius:14px;border:1px solid #0001;background:#fff}
+.dim{opacity:.64;font-size:12px;line-height:1.55}.hero .dim{font-size:13px}
+.card{border:1px solid color-mix(in srgb,currentColor 8%,transparent);border-radius:16px;padding:18px;margin-top:16px;background:color-mix(in srgb,var(--orca-bg,#fff) 88%,transparent);box-shadow:0 8px 24px #18213a09;backdrop-filter:blur(12px)}
+.section-head{display:flex;align-items:center;justify-content:space-between;gap:16px;margin-bottom:14px}
+.machine{display:flex;align-items:flex-end;justify-content:flex-end;gap:8px;padding:3px 0}
+.head-slot{--tool:#8792a2;display:flex;flex-direction:column;align-items:center;min-width:50px;padding:5px 4px;border-radius:10px;color:#8792a2;opacity:.48;transition:transform .18s,opacity .18s,background .18s}
+.head-slot svg{width:38px;height:48px}.head-slot.used{opacity:1;color:var(--tool);background:color-mix(in srgb,var(--tool) 10%,transparent);transform:translateY(-3px)}
+.head-slot .head-id{margin-top:-3px;font-size:11px;font-weight:800;color:var(--orca-fg,#202938)}
+.head-slot .head-lane{max-width:62px;overflow:hidden;text-overflow:ellipsis;font-size:9px;white-space:nowrap;opacity:.72}
+.lane-grid{display:grid;gap:10px}.lane-row{display:grid;grid-template-columns:minmax(140px,1fr) auto auto minmax(210px,1.25fr) auto;align-items:center;gap:12px;padding:11px 12px;border:1px solid color-mix(in srgb,currentColor 7%,transparent);border-radius:12px;background:color-mix(in srgb,currentColor 2.5%,transparent)}
+.lane-tool{display:flex;align-items:center;gap:8px;font-weight:700}.lane-material{font-size:11px;opacity:.58}.lane-arrow{opacity:.35}
+.dot{display:inline-block;flex:0 0 auto;width:12px;height:12px;border-radius:50%;border:1px solid #0002;box-shadow:0 0 0 3px color-mix(in srgb,currentColor 5%,transparent)}
+select{width:100%;padding:9px 10px;background:var(--orca-bg,#fff);color:inherit;border:1px solid color-mix(in srgb,currentColor 13%,transparent);border-radius:9px;font-size:13px;outline:none}
+select:focus,input:focus{border-color:var(--orca-accent,#5865e8);box-shadow:0 0 0 3px color-mix(in srgb,var(--orca-accent,#5865e8) 13%,transparent)}
+label{display:flex;align-items:center;gap:8px;padding:6px 0;cursor:pointer;font-size:13px}label input{vertical-align:-1px}input[type=checkbox]{width:15px;height:15px;accent-color:var(--orca-accent,#5865e8)}
+.tempgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(125px,1fr));gap:10px;margin:0 0 12px}
+.tempgrid label{display:block;padding:10px 11px;border:1px solid color-mix(in srgb,currentColor 7%,transparent);border-radius:11px;background:color-mix(in srgb,currentColor 2.5%,transparent);font-size:11px;font-weight:650;opacity:.8}
+.tempgrid input{width:100%;margin-top:5px;padding:7px 8px;background:var(--orca-bg,#fff);color:inherit;border:1px solid color-mix(in srgb,currentColor 12%,transparent);border-radius:8px;font-size:16px;font-weight:650;outline:none}
+.pill{display:inline-flex;align-items:center;gap:6px;padding:4px 11px;border-radius:20px;font-size:11px;font-weight:750;margin-top:10px;background:color-mix(in srgb,var(--orca-accent,#2a7) 14%,transparent);color:var(--orca-accent,#2a7)}
+.pill:before{content:"";width:6px;height:6px;border-radius:50%;background:currentColor;box-shadow:0 0 0 3px color-mix(in srgb,currentColor 12%,transparent)}
+.warn{color:#b86e00}.bad{color:#d03030}#message{min-height:20px;margin-top:12px;font-size:13px;line-height:1.55}#status{font-weight:650}
+.feet{display:flex;gap:9px;padding:14px 20px;justify-content:flex-end;align-items:center;flex-wrap:wrap;border-top:1px solid color-mix(in srgb,currentColor 8%,transparent);background:color-mix(in srgb,var(--orca-bg,#fff) 86%,transparent);backdrop-filter:blur(16px);position:sticky;bottom:0}.feet .gap{flex:1}
+button{padding:9px 16px;cursor:pointer;border:1px solid color-mix(in srgb,currentColor 12%,transparent);border-radius:9px;background:var(--orca-bg,#fff);color:inherit;font-size:13px;font-weight:650;transition:transform .12s,filter .12s,box-shadow .12s}
+button.main{padding:10px 20px;background:linear-gradient(135deg,var(--orca-accent,#5865e8),color-mix(in srgb,var(--orca-accent,#5865e8) 72%,#20b8a6));color:#fff;border:0;box-shadow:0 5px 14px color-mix(in srgb,var(--orca-accent,#5865e8) 24%,transparent)}
+button.main:disabled{opacity:.45;box-shadow:none}button:disabled{opacity:.45;cursor:default}button:not(:disabled):hover{filter:brightness(1.06);transform:translateY(-1px)}
+.toolname{font-weight:700}.grams{opacity:.55;font-size:11px;white-space:nowrap}
+.notower{display:flex;align-items:center;column-gap:14px;flex-wrap:wrap}.notower .poop{opacity:.85}.notower .poop input{width:72px;padding:5px 7px;background:var(--orca-bg,#fff);color:inherit;border:1px solid color-mix(in srgb,currentColor 12%,transparent);border-radius:7px;font-size:13px;outline:none}.notower .warn{flex-basis:100%;font-size:12px;padding:0 0 6px 23px}
+@media(max-width:700px){.wrap{padding:14px 12px 8px}.hero{padding:16px;gap:14px}.hero-art,.hero img{width:76px;height:76px}.hero-art svg{width:56px;height:56px}h1{font-size:21px}.section-head{align-items:flex-start;flex-direction:column}.machine{align-self:center}.lane-row{grid-template-columns:1fr auto auto;gap:8px}.lane-row>.lane-tool{grid-column:1;grid-row:1}.lane-row>.grams{grid-column:2;grid-row:1}.lane-row>.dot{grid-column:3;grid-row:1}.lane-row>.lane-arrow{display:none}.lane-row>div:nth-child(4){grid-column:1/-1;grid-row:2}.card{padding:14px}.feet{padding:12px}.feet .gap{display:none}}
 </style></head><body>
 <div class="wrap">
-<div class="top"><img id="thumb" hidden alt=""><div><h1 id="name"></h1><div class="dim" id="facts"></div><div class="pill" id="status">Reading the printer...</div></div></div>
-<div id="mapbox" class="card" hidden><h2>Filament to lane</h2><table id="map"></table></div>
-<div class="card"><h2>This print only</h2><div id="options"></div>
+<div class="hero"><div class="hero-art"><img id="thumb" hidden alt=""><svg id="hero-tool" viewBox="0 0 80 80" aria-hidden="true"><path d="M22 10h36v12H22z" fill="currentColor" opacity=".32"/><path d="M27 22h26v25l-7 11h-12l-7-11z" fill="none" stroke="currentColor" stroke-width="4" stroke-linejoin="round"/><path d="M34 58h12l-6 14z" fill="currentColor"/><path d="M15 31h8M57 31h8M17 42h7M56 42h7" stroke="currentColor" stroke-width="3" stroke-linecap="round" opacity=".55"/><circle cx="40" cy="34" r="5" fill="currentColor" opacity=".5"/></svg></div><div><h1 id="name"></h1><div class="dim" id="facts"></div><div class="pill" id="status">Reading the printer...</div></div></div>
+<div id="mapbox" class="card" hidden><div class="section-head"><h2>Filament to lane</h2><div class="machine" id="machine" aria-label="Toolchanger"></div></div><div id="map" class="lane-grid"></div></div>
+<div class="card"><h2>This print only</h2><div id="temperatures" class="tempgrid"></div><div id="options"></div>
 <label id="plate"><input type="checkbox" id="buildplate_check" checked> Build plate check</label>
+<div id="nt" class="notower" hidden title="For prints sliced without a prime tower: after each tool change, the new tool purges this much filament into the bucket."><label><input type="checkbox" id="notower"> Notower: purge into the bucket after each tool change (no prime tower)</label><label class="poop"><input type="number" id="poop" min="0.1" max="100" step="0.1"> g per tool change</label><div class="warn">Needs a poop bucket fitted on the printer; a nozzle brush is recommended.</div></div>
 <label id="tl" hidden><input type="checkbox" id="timelapse"> Timelapse <span class="dim" id="tlnote"></span></label></div>
 <div id="message"></div>
 </div>
@@ -697,38 +826,50 @@ const text=(tag,value,cls)=>{const e=document.createElement(tag);e.textContent=v
 const dot=c=>{const s=document.createElement('span');s.className='dot';if(/^#?[0-9a-f]{3,8}$/i.test(c||''))s.style.background=c[0]=='#'?c:'#'+c;return s};
 $('name').textContent=job.name;
 $('facts').textContent=[job.time,job.tools.map(t=>'T'+t.tool+' '+t.material).join(', ')].filter(Boolean).join(' | ');
-if(job.thumbnail){$('thumb').src='data:image/png;base64,'+job.thumbnail;$('thumb').hidden=false}
+$('hero-tool').hidden=!!job.thumbnail;if(job.thumbnail){$('thumb').src='data:image/png;base64,'+job.thumbnail;$('thumb').hidden=false}
 function problems(){const out=[];if(!view)return ['-'];if(view.blocked)out.push(view.blocked);
  if(view.afc&&!view.bypass){const seen={};for(const t of job.tools){const n=mapping[t.tool],l=view.lanes.find(x=>x.name==n);
   if(!l)out.push('T'+t.tool+' has no lane.');else if(!l.filled)out.push('T'+t.tool+': '+n+' has no filament.');
   else if(seen[n]&&!view.share)out.push(n+' is used twice.');seen[n]=1}}return out}
 function warnings(){const out=[];if(!view||!view.afc||view.bypass)return out;for(const t of job.tools){const l=view.lanes.find(x=>x.name==mapping[t.tool]);
  if(l&&l.material&&t.material&&l.material.replace(/\W/g,'').toUpperCase()!=t.material.replace(/\W/g,'').toUpperCase())out.push('T'+t.tool+' was sliced for '+t.material+', '+l.name+' has '+l.material+'.')}return out}
-function drawMap(){const table=$('map');table.textContent='';for(const t of job.tools){const r=table.insertRow();
- const a=r.insertCell();a.className='toolname';a.append(dot(t.colour),' T'+t.tool+' '+t.material);
- const g=r.insertCell();g.className='grams';g.textContent=t.grams?t.grams.toFixed(1)+' g':'';
- r.insertCell().textContent='to';const c=r.insertCell();const s=document.createElement('select');
+function drawMachine(){const box=$('machine');box.textContent='';for(let i=0;i<4;i++){const t=job.tools.find(x=>x.tool===i),l=t&&view.lanes.find(x=>x.name===mapping[i]);
+ const slot=text('div','','head-slot'+(t?' used':''));slot.dataset.tool=i;const colour=(t&&(t.colour||(l&&l.colour)))||'#8792a2';slot.style.setProperty('--tool',colour[0]=='#'?colour:'#'+colour);
+ slot.innerHTML='<svg viewBox="0 0 44 58" aria-hidden="true"><path d="M9 3h26v9H9z" fill="currentColor" opacity=".3"/><path d="M12 12h20v23l-5 8h-10l-5-8z" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linejoin="round"/><path d="M19 43h6l-3 11z" fill="currentColor"/><path d="M16 21h12M16 27h12" stroke="currentColor" stroke-width="2" opacity=".45"/></svg>';
+ const id=text('span','T'+i,'head-id'),lane=text('span',t?(mapping[i]||'unmapped'):'parked','head-lane');slot.append(id,lane);box.append(slot)}}
+function drawMap(){const grid=$('map');grid.textContent='';for(const t of job.tools){const r=text('div','','lane-row');
+ const a=text('div','T'+t.tool+' '+t.material,'lane-tool');a.prepend(dot(t.colour));
+ const g=text('div',t.grams?t.grams.toFixed(1)+' g':'','grams');
+ const arrow=text('span','→','lane-arrow');const c=document.createElement('div'),s=document.createElement('select');s.dataset.tool=t.tool;
  for(const l of view.lanes){const o=document.createElement('option');o.value=l.name;o.textContent=l.name+' ('+l.extruder+') '+(l.filled?l.material||'unset':'empty');s.append(o)}
  s.value=mapping[t.tool]||'';s.onchange=()=>choose(t.tool,s.value);c.append(s);
- const l=view.lanes.find(x=>x.name==mapping[t.tool]);r.insertCell().append(dot(l?l.colour:''))}}
+ const l=view.lanes.find(x=>x.name===mapping[t.tool]);r.append(a,g,arrow,c,dot(l?l.colour:''));grid.append(r)}}
 function choose(tool,lane){if(!view.share)for(const k in mapping)if(k!=tool&&mapping[k]==lane)mapping[k]=mapping[tool];mapping[tool]=lane;draw()}
-function draw(){if(!view)return;$('mapbox').hidden=!view.afc||view.bypass||!job.tools.length;if(!$('mapbox').hidden)drawMap();
+function draw(){if(!view)return;$('mapbox').hidden=!view.afc||view.bypass||!job.tools.length;if(!$('mapbox').hidden){drawMap();drawMachine()}
  const bad=problems(),warn=warnings(),m=$('message');m.textContent='';if(bad.length)m.append(text('div',bad.join(' '),'bad'));if(warn.length)m.append(text('div',warn.join(' '),'warn'));
  if(view.printing)m.append(text('div',view.queue_uploads?'The printer is printing. With Upload and Print, Moonraker adds this file to its print queue.':'The printer is printing, and Moonraker has queue_gcode_uploads off, so this file will be stored but not queued or printed.','warn'));
  $('apply').disabled=busy||bad.length>0;for(const id of ['refresh','auto','cancel','skip'])$(id).disabled=busy;
  $('auto').hidden=$('mapbox').hidden}
+function addTemp(box,key,label,value,min,max){const l=document.createElement('label');l.textContent=label+' (°C)';const i=document.createElement('input');i.type='number';i.min=min;i.max=max;i.step=1;i.value=value;i.dataset.temp=key;l.append(i);box.append(l)}
 function load(state){view=state;mapping=Object.assign({},state.mapping);
  $('status').textContent='Printer: '+(state.state||'unknown');const box=$('options');box.textContent='';
+ const grid=$('temperatures'),temps=state.temperatures;grid.textContent='';
+ addTemp(grid,'bed','Bed',temps.bed,0,120);if(state.chamber)addTemp(grid,'chamber','Chamber',temps.chamber,0,100);
+ for(const t of job.tools)addTemp(grid,'hotend'+t.tool,'T'+t.tool+' nozzle',temps.hotends[t.tool],50,320);
  for(const o of state.options){const l=document.createElement('label'),i=document.createElement('input');i.type='checkbox';i.dataset.option=o.id;i.checked=o.on;l.append(i,' '+o.label);box.append(l)}
  const t=state.timelapse;$('tl').hidden=!t;if(t){$('timelapse').checked=t.on;
   $('tlnote').textContent=!t.enabled||t.mode!='layermacro'?'(ticking this turns on layer timelapse on the printer)':''}
+ const n=state.notower;$('nt').hidden=!n;if(n){$('notower').checked=n.on;$('poop').value=n.grams}$('poop').disabled=!$('notower').checked;
  draw()}
+$('notower').onchange=()=>{$('poop').disabled=!$('notower').checked};
 function options(){const out={buildplate_check:$('buildplate_check').checked};document.querySelectorAll('[data-option]').forEach(i=>out[i.dataset.option]=i.checked);return out}
+function temperatures(){const out={hotends:{}};document.querySelectorAll('[data-temp]').forEach(i=>{const key=i.dataset.temp;if(key.startsWith('hotend'))out.hotends[key.slice(6)]=Number(i.value);else out[key]=Number(i.value)});return out}
 window.orca.onMessage(d=>{busy=false;if(d.kind=='state')load(d);else if(d.kind=='mapping'){mapping=d.mapping;draw()}
  else if(d.kind=='error'){if(!view){$('status').textContent='';}$('message').textContent='';$('message').append(text('div',d.message,'bad'));$('apply').disabled=!view;for(const id of ['refresh','auto','cancel','skip'])$(id).disabled=false}});
 $('refresh').onclick=()=>{busy=true;draw();send({action:'read'})};$('auto').onclick=()=>{send({action:'auto'})};
 $('cancel').onclick=()=>send({action:'cancel'});$('skip').onclick=()=>send({action:'skip'});
-$('apply').onclick=()=>{busy=true;draw();send({action:'apply',mapping,options:options(),timelapse:view.timelapse?$('timelapse').checked:null})};
+$('apply').onclick=()=>{busy=true;draw();send({action:'apply',mapping,options:options(),temperatures:temperatures(),timelapse:view.timelapse?$('timelapse').checked:null,
+ notower:view.notower?{on:$('notower').checked,grams:Number($('poop').value)}:null})};
 send({action:'read'});
 </script></body></html>"""
 
@@ -809,8 +950,13 @@ class SetupSession:
                 self.post(view_state(self.last_snapshot, self.job, self.prefs))
             else:
                 apply_setup(self.client, self.job, self.path, message)
-                self.prefs.save(timelapse=message.get("timelapse"),
-                                options=message.get("options") or {})
+                remembered = {"timelapse": message.get("timelapse"),
+                              "options": message.get("options") or {},
+                              "mapping": message.get("mapping") or {},
+                              "temperatures": message.get("temperatures") or {}}
+                if message.get("notower") is not None:  # single-tool sends don't offer it
+                    remembered["notower"] = message["notower"]
+                self.prefs.save(**remembered)
                 self.finish("continue")
         except (SetupError, OSError, ValueError, KeyError, TypeError) as error:
             self.post({"kind": "error", "message": str(error)})
