@@ -115,6 +115,32 @@ def _slot_list(key, *sources):
     return []
 
 
+def _tool_slots(*sources):
+    """The tools a print uses, and the filament slot each tool prints. Orca's
+    filament_nozzle_map gives each slot's tool (0-based); filament_map (1-based)
+    when it's missing, since that one can be all 1s for the Creator 5. Without
+    either, slot n is tool n. Like creator5_tool_slots in Kalico's virtual_sdcard.py."""
+    used = _slot_list(r"filament used \[mm\]", *sources)
+    mapping = ([v + 1 for v in _slot_list(r"filament_nozzle_map", *sources)]
+               or _slot_list(r"filament_map", *sources))
+    if not mapping:
+        return [i for i, v in enumerate(used[:TOOL_COUNT]) if v > 0], {i: i for i in range(TOOL_COUNT)}
+    tool_of = [int(v) - 1 for v in mapping]
+    order = [i for i, v in enumerate(used) if v > 0]
+    slots = {}
+    for slot in order + list(range(len(tool_of))):
+        if slot < len(tool_of) and 0 <= tool_of[slot] < TOOL_COUNT:
+            slots.setdefault(tool_of[slot], slot)
+    tools = sorted({tool_of[s] for s in order if s < len(tool_of) and 0 <= tool_of[s] < TOOL_COUNT})
+    return tools, slots
+
+
+def _tool_value(values, slots, tool):
+    """A per-filament number for the slot the tool prints, 0 when it has none."""
+    slot = slots.get(tool)
+    return values[slot] if slot is not None and slot < len(values) else 0.0
+
+
 def start_command(header, footer=""):
     """The C5_PRINT_START the firmware would generate for this file. It has to stay
     in step with creator5_start_command in Kalico's virtual_sdcard.py."""
@@ -150,16 +176,15 @@ def start_command(header, footer=""):
     material_header = header
     if len(header) >= WINDOW_BYTES and not header.endswith(("\n", "\r")):
         material_header = header.rpartition("\n")[0]
-    used = _slot_list(r"filament used \[mm\]", footer, material_header)
-    tools = [index for index, value in enumerate(used[:TOOL_COUNT]) if value > 0]
+    tools, slots = _tool_slots(footer, material_header)
     if not tool_seen and tools:
         tool = tools[0]
     temps = _slot_list(r"nozzle_temperature_initial_layer", footer, material_header)
     if hotend is None:
         hotend = preheat
     # Orca's per-filament first-layer nozzle temperature when the start G-code has no M104/M109
-    if hotend is None and tool < len(temps) and temps[tool] > 0:
-        hotend = temps[tool]
+    if hotend is None and _tool_value(temps, slots, tool) > 0:
+        hotend = _tool_value(temps, slots, tool)
     if hotend is None:
         raise SetupError("No hotend temperature found near the start of the G-code.")
     materials = ()
@@ -168,15 +193,16 @@ def start_command(header, footer=""):
         for found in re.finditer(r"^[ \t]*;[ \t]*filament_type[ \t]*=[ \t]*([^\r\n]*)", source, re.M):
             pass
         if found:
-            materials = found.group(1).split(";", 4)
+            materials = found.group(1).split(";")
             break
     command = "C5_PRINT_START TOOL=%d HOTEND=%g BED=%g" % (tool, hotend, bed or 0.0)
     if first_layer is not None:
         command += " FIRST_LAYER_HEIGHT=%g" % first_layer
     for index in range(TOOL_COUNT):
         material = "UNKNOWN"
-        if index < len(materials):
-            value = materials[index].strip()
+        slot = slots.get(index)
+        if slot is not None and slot < len(materials):
+            value = materials[slot].strip()
             if len(value) >= 2 and value[0] in "\"'" and value[-1] == value[0]:
                 value = value[1:-1].strip()
             if re.fullmatch(r"[A-Za-z0-9+_./-]+", value):
@@ -185,17 +211,18 @@ def start_command(header, footer=""):
     if tools:
         command += " USED_TOOLS=%s" % ",".join(map(str, tools))
     for index in tools:
-        if index != tool and index < len(temps) and temps[index] > 0:
-            command += " HOTEND%d=%g" % (index, temps[index])
+        if index != tool and _tool_value(temps, slots, index) > 0:
+            command += " HOTEND%d=%g" % (index, _tool_value(temps, slots, index))
     idle = _slot_list(r"idle_temperature", footer, material_header)
-    for index, value in enumerate(idle[:TOOL_COUNT]):
-        if value > 0:
-            command += " IDLE%d=%g" % (index, value)
+    for index in range(TOOL_COUNT):
+        if _tool_value(idle, slots, index) > 0:
+            command += " IDLE%d=%g" % (index, _tool_value(idle, slots, index))
     if chamber is None:
         temps = _slot_list(r"chamber_temperature", footer, material_header)
         active = _slot_list(r"activate_chamber_temp_control", footer, material_header)
-        chamber = max([temps[index] for index in (tools or [tool])
-                       if index < len(temps) and (index >= len(active) or active[index] > 0)] or [0.0])
+        chamber = max([temps[slots[index]] for index in (tools or [tool])
+                       if slots.get(index) is not None and slots[index] < len(temps)
+                       and (slots[index] >= len(active) or active[slots[index]] > 0)] or [0.0])
     if chamber > 0:
         command += " CHAMBER=%g" % chamber
     poop = file_poop(header, footer)
@@ -219,8 +246,9 @@ def file_poop(*sources):
 def notower_parameters(grams, tools, *sources):
     """The DENSITY<n>=... POOP=<grams> tail of C5_PRINT_START for a notower print."""
     density = _slot_list(r"filament_density", *sources)
-    parameters = {"DENSITY%d" % index: density[index] for index in tools
-                  if index < len(density) and density[index] > 0}
+    _, slots = _tool_slots(*sources)
+    parameters = {"DENSITY%d" % index: _tool_value(density, slots, index) for index in tools
+                  if _tool_value(density, slots, index) > 0}
     parameters["POOP"] = grams
     return parameters
 
@@ -354,13 +382,24 @@ def read_job(path, name=""):
     colours = _split_list(stats.get("filament_colour") or stats.get("extruder_colour"), ";")
     lengths = _split_list(stats.get("filament used [mm]"), ",")
     grams = _split_list(stats.get("filament used [g]"), ",")
-    used = [i for i in range(len(lengths)) if _number(lengths, i) > 0] or sorted(tool_lines) or [0]
+    # The tool each slot prints on: Orca's filament_nozzle_map (0-based), else
+    # filament_map (1-based; it can be all 1s for the Creator 5)
+    nozzles = _split_list(stats.get("filament_nozzle_map"), ",")
+    maps = ([str(int(_number(nozzles, i)) + 1) for i in range(len(nozzles))]
+            or _split_list(stats.get("filament_map"), ","))
+    by_tool = {}
+    for slot in [i for i in range(len(lengths)) if _number(lengths, i) > 0]:
+        tool = int(_number(maps, slot)) - 1 if maps else slot
+        if 0 <= tool < TOOL_COUNT:
+            by_tool.setdefault(tool, []).append(slot)
+    if not by_tool:
+        by_tool = {i: [i] for i in sorted(tool_lines) if i < TOOL_COUNT} or {0: [0]}
     tools = [{
-        "tool": i,
-        "material": types[i] if i < len(types) else "",
-        "colour": colours[i] if i < len(colours) else "",
-        "grams": _number(grams, i),
-    } for i in used if i < TOOL_COUNT]
+        "tool": tool,
+        "material": types[slots[0]] if slots[0] < len(types) else "",
+        "colour": colours[slots[0]] if slots[0] < len(colours) else "",
+        "grams": sum(_number(grams, slot) for slot in slots),
+    } for tool, slots in sorted(by_tool.items())]
     header, footer = read_ends(path)
     explicit = re.search(r"^\s*(C5_PRINT_START\b[^\r\n]*)", header, re.I | re.M)
     command = explicit.group(1) if explicit else start_command(header, footer)
@@ -390,8 +429,7 @@ def rewrite_job(source, target, overrides, timelapse, poop=None):
         footer = old_lines.sub("", footer)
         header = (prefix + old_lines.sub("", header))[:WINDOW_BYTES]
         if explicit:  # the firmware reads the poop line only for the command it generates
-            used = _slot_list(r"filament used \[mm\]", footer, header)
-            tools = [index for index, value in enumerate(used[:TOOL_COUNT]) if value > 0]
+            tools, _ = _tool_slots(footer, header)
             start_overrides.update(notower_parameters(poop, tools, footer, header))
     if overrides and not explicit:
         prefix += NOTE + "\n" + with_parameters(start_command(header, footer), overrides) + "\n"
@@ -771,7 +809,7 @@ def view_state(snap, job, prefs=None):
 # --- the window
 
 PAGE = r"""<!doctype html><html><head><meta charset="utf-8"><style>
-*{box-sizing:border-box}
+*{box-sizing:border-box}[hidden]{display:none!important}
 body{margin:0;padding:0;font:14px/1.45 Inter,ui-sans-serif,system-ui,-apple-system,Segoe UI,sans-serif;background:var(--orca-bg,#f2f5fa);color:var(--orca-fg,#202938);display:flex;flex-direction:column;min-height:100vh}
 body:before{content:"";position:fixed;inset:0;z-index:-1;pointer-events:none;background:radial-gradient(circle at 8% 0%,color-mix(in srgb,var(--orca-accent,#5865e8) 16%,transparent),transparent 36%),radial-gradient(circle at 100% 30%,color-mix(in srgb,#20b8a6 12%,transparent),transparent 34%)}
 .wrap{width:min(1080px,100%);margin:0 auto;padding:24px 20px 12px;flex:1}
@@ -797,7 +835,7 @@ label{display:flex;align-items:center;gap:8px;padding:6px 0;cursor:pointer;font-
 .tempgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(125px,1fr));gap:10px;margin:0 0 12px}
 .tempgrid label{display:block;padding:10px 11px;border:1px solid color-mix(in srgb,currentColor 7%,transparent);border-radius:11px;background:color-mix(in srgb,currentColor 2.5%,transparent);font-size:11px;font-weight:650;opacity:.8}
 .tempgrid input{width:100%;margin-top:5px;padding:7px 8px;background:var(--orca-bg,#fff);color:inherit;border:1px solid color-mix(in srgb,currentColor 12%,transparent);border-radius:8px;font-size:16px;font-weight:650;outline:none}
-.pill{display:inline-flex;align-items:center;gap:6px;padding:4px 11px;border-radius:20px;font-size:11px;font-weight:750;margin-top:10px;background:color-mix(in srgb,var(--orca-accent,#2a7) 14%,transparent);color:var(--orca-accent,#2a7)}
+.pill{display:inline-flex;align-items:center;gap:6px;padding:4px 11px;border-radius:20px;font-size:12px;font-weight:750;margin-top:10px;background:color-mix(in srgb,var(--orca-accent,#2a7) 16%,transparent);color:color-mix(in srgb,var(--orca-accent,#2a7) 60%,var(--orca-fg,#202938))}
 .pill:before{content:"";width:6px;height:6px;border-radius:50%;background:currentColor;box-shadow:0 0 0 3px color-mix(in srgb,currentColor 12%,transparent)}
 .warn{color:#b86e00}.bad{color:#d03030}#message{min-height:20px;margin-top:12px;font-size:13px;line-height:1.55}#status{font-weight:650}
 .feet{display:flex;gap:9px;padding:14px 20px;justify-content:flex-end;align-items:center;flex-wrap:wrap;border-top:1px solid color-mix(in srgb,currentColor 8%,transparent);background:color-mix(in srgb,var(--orca-bg,#fff) 86%,transparent);backdrop-filter:blur(16px);position:sticky;bottom:0}.feet .gap{flex:1}
@@ -805,7 +843,7 @@ button{padding:9px 16px;cursor:pointer;border:1px solid color-mix(in srgb,curren
 button.main{padding:10px 20px;background:linear-gradient(135deg,var(--orca-accent,#5865e8),color-mix(in srgb,var(--orca-accent,#5865e8) 72%,#20b8a6));color:#fff;border:0;box-shadow:0 5px 14px color-mix(in srgb,var(--orca-accent,#5865e8) 24%,transparent)}
 button.main:disabled{opacity:.45;box-shadow:none}button:disabled{opacity:.45;cursor:default}button:not(:disabled):hover{filter:brightness(1.06);transform:translateY(-1px)}
 .toolname{font-weight:700}.grams{opacity:.55;font-size:11px;white-space:nowrap}
-.notower{display:flex;align-items:center;column-gap:14px;flex-wrap:wrap}.notower .poop{opacity:.85}.notower .poop input{width:72px;padding:5px 7px;background:var(--orca-bg,#fff);color:inherit;border:1px solid color-mix(in srgb,currentColor 12%,transparent);border-radius:7px;font-size:13px;outline:none}.notower .warn{flex-basis:100%;font-size:12px;padding:0 0 6px 23px}
+.notower{display:flex;align-items:center;column-gap:14px;flex-wrap:wrap}.notower .poop{opacity:.85;flex-basis:100%;padding:2px 0 4px 23px}.notower .poop input{width:72px;padding:5px 7px;background:var(--orca-bg,#fff);color:inherit;border:1px solid color-mix(in srgb,currentColor 12%,transparent);border-radius:7px;font-size:13px;outline:none}.notower .warn{flex-basis:100%;font-size:12px;padding:0 0 6px 23px}
 @media(max-width:700px){.wrap{padding:14px 12px 8px}.hero{padding:16px;gap:14px}.hero-art,.hero img{width:76px;height:76px}.hero-art svg{width:56px;height:56px}h1{font-size:21px}.section-head{align-items:flex-start;flex-direction:column}.machine{align-self:center}.lane-row{grid-template-columns:1fr auto auto;gap:8px}.lane-row>.lane-tool{grid-column:1;grid-row:1}.lane-row>.grams{grid-column:2;grid-row:1}.lane-row>.dot{grid-column:3;grid-row:1}.lane-row>.lane-arrow{display:none}.lane-row>div:nth-child(4){grid-column:1/-1;grid-row:2}.card{padding:14px}.feet{padding:12px}.feet .gap{display:none}}
 </style></head><body>
 <div class="wrap">
@@ -826,7 +864,7 @@ const text=(tag,value,cls)=>{const e=document.createElement(tag);e.textContent=v
 const dot=c=>{const s=document.createElement('span');s.className='dot';if(/^#?[0-9a-f]{3,8}$/i.test(c||''))s.style.background=c[0]=='#'?c:'#'+c;return s};
 $('name').textContent=job.name;
 $('facts').textContent=[job.time,job.tools.map(t=>'T'+t.tool+' '+t.material).join(', ')].filter(Boolean).join(' | ');
-$('hero-tool').hidden=!!job.thumbnail;if(job.thumbnail){$('thumb').src='data:image/png;base64,'+job.thumbnail;$('thumb').hidden=false}
+$('hero-tool').toggleAttribute('hidden',!!job.thumbnail);if(job.thumbnail){$('thumb').src='data:image/png;base64,'+job.thumbnail;$('thumb').hidden=false}
 function problems(){const out=[];if(!view)return ['-'];if(view.blocked)out.push(view.blocked);
  if(view.afc&&!view.bypass){const seen={};for(const t of job.tools){const n=mapping[t.tool],l=view.lanes.find(x=>x.name==n);
   if(!l)out.push('T'+t.tool+' has no lane.');else if(!l.filled)out.push('T'+t.tool+': '+n+' has no filament.');
@@ -993,7 +1031,7 @@ if orca is not None:
                 job = read_job(path, ctx.output_name or "")
                 session = SetupSession(Moonraker(address, str(get("printhost_apikey") or "")), job, path)
                 session.window = orca.host.ui.create_window(
-                    html=page_html(job), title="OpenCreator Send", width=640, height=620,
+                    html=page_html(job), title="OpenCreator Send", width=860, height=900,
                     on_message=session.on_message, on_close=lambda: session.finish(session.result),
                     style=orca.host.ui.WINDOW_MODAL)
             except Exception as error:  # a setup problem must not stop an ordinary send

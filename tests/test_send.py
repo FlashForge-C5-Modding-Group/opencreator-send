@@ -34,6 +34,28 @@ FOOTER = """; filament used [mm] = 0.00,120.00,50.00
 ; estimated printing time (normal mode) = 1h 2m
 """
 DENSITY = "; filament_density = 1.24,1.27,1.1\n"
+# Six filament slots; only slot 5 prints, on tool 2 (filament_nozzle_map is
+# 0-based, filament_map 1-based)
+MAPPED = """; filament used [mm] = 0,0,0,0,0,300
+; filament used [g] = 0,0,0,0,0,9.5
+; filament_type = PLA;PLA;PETG;PLA;PLA;ASA
+; filament_colour = #111111;#222222;#333333;#444444;#555555;#CC3333
+; filament_map = 1,2,3,4,1,3
+; filament_nozzle_map = 0,1,2,3,0,2
+; nozzle_temperature_initial_layer = 210,210,240,210,210,260
+; idle_temperature = 0,0,0,0,0,170
+; filament_density = 1.24,1.24,1.27,1.24,1.24,1.07
+"""
+# Four colours on four tools; Orca's filament_map is all 1s here, as it is for
+# the Creator 5 with "Auto For Flush"
+FOURCOLOUR = """; filament used [mm] = 100,200,300,400
+; filament used [g] = 1,2,3,4
+; filament_type = PLA;PLA;PLA;PLA
+; filament_colour = #FFFFFF;#0000FF;#FFFF00;#FF0000
+; filament_map = 1,1,1,1
+; filament_map_mode = Auto For Flush
+; filament_nozzle_map = 0,1,2,3
+"""
 
 
 def lane(name, ext, material, colour, tool, filled=True):
@@ -133,7 +155,9 @@ def check_command_matches_firmware(firmware):
                            ("M104 S200\n", FOOTER),  # no tool line: the first used tool
                            ("; poop=1.5\n" + HEADER, FOOTER + DENSITY), ("poop=\n" + HEADER, FOOTER + DENSITY), ("; poop\n" + HEADER, FOOTER),
                            (HEADER, FOOTER + DENSITY + "; poop = 3\n"), ("; poop=0\n" + HEADER, FOOTER + DENSITY),
-                           ("; poop=2\nM109 S220\n", "; filament used [mm] = 0,0,30\n" + DENSITY)]:
+                           ("; poop=2\nM109 S220\n", "; filament used [mm] = 0,0,30\n" + DENSITY),
+                           ("M190 S100\n", MAPPED), ("; poop=1\nM109 S255\nM191 S40\n", MAPPED),
+                           ("M109 S220\n", FOURCOLOUR)]:
         assert send.start_command(header, footer) == scope["creator5_start_command"](header, footer), (header[:40], footer[:40])
     # what the plugin writes is what the firmware reads: a notower file it leaves to the firmware
     path = job_file("; poop=5\n" + HEADER + FOOTER + DENSITY)
@@ -165,6 +189,19 @@ def check_job():
     os.remove(single)
     assert send.start_command("; poop =\n" + HEADER, FOOTER + DENSITY).endswith(" CHAMBER=45 DENSITY1=1.27 DENSITY2=1.1 POOP=2")
     assert "POOP" not in send.start_command(HEADER, FOOTER + DENSITY)
+    mapped = job_file("M190 S100\n" + MAPPED)
+    job = send.read_job(mapped)
+    assert job["tools"] == [{"tool": 2, "material": "ASA", "colour": "#CC3333", "grams": 9.5}], job["tools"]
+    assert job["temperatures"]["hotends"] == {"2": 260.0}, job["temperatures"]
+    os.remove(mapped)
+    command = send.start_command("M190 S100\n", MAPPED)
+    assert command.startswith("C5_PRINT_START TOOL=2 HOTEND=260 BED=100 MATERIAL0=PLA MATERIAL1=PLA MATERIAL2=ASA"), command
+    assert " USED_TOOLS=2 IDLE2=170" in command, command
+    four = job_file("M109 S220\n" + FOURCOLOUR)
+    job = send.read_job(four)
+    assert [(t["tool"], t["grams"]) for t in job["tools"]] == [(0, 1.0), (1, 2.0), (2, 3.0), (3, 4.0)], job["tools"]
+    os.remove(four)
+    assert " USED_TOOLS=0,1,2,3" in send.start_command("M109 S220\n", FOURCOLOUR)
     print("job read")
 
 
