@@ -31,7 +31,7 @@ FRAME_COMMAND = "TIMELAPSE_TAKE_FRAME"
 NOTE = "; OpenCreator Send: options for this print"
 # Kalico's creator5_poop line: notower bucket purge grams after each tool change
 POOP_LINE = re.compile(r"^[ \t]*;?[ \t]*poop[ \t]*=[ \t]*([0-9]*\.?[0-9]+)?[ \t]*$", re.I | re.M)
-POOP_GRAMS = 2.0
+POOP_GRAMS = 0.05
 # switch, C5_PRINT_START parameter, label
 OPTIONS = (
     ("flow_calibration", "FLOW_CALIBRATION", "Flow calibration"),
@@ -233,7 +233,7 @@ def start_command(header, footer=""):
 
 
 def file_poop(*sources):
-    """Grams from the first 'poop=<grams>' line, 2 without a number, None without the
+    """Grams from the first 'poop=<grams>' line, 0.05 without a number, None without the
     line or for 0, like creator5_poop in Kalico's virtual_sdcard.py."""
     for source in sources:
         match = POOP_LINE.search(source)
@@ -851,7 +851,7 @@ button.main:disabled{opacity:.45;box-shadow:none}button:disabled{opacity:.45;cur
 <div id="mapbox" class="card" hidden><div class="section-head"><h2>Filament to lane</h2><div class="machine" id="machine" aria-label="Toolchanger"></div></div><div id="map" class="lane-grid"></div></div>
 <div class="card"><h2>This print only</h2><div id="temperatures" class="tempgrid"></div><div id="options"></div>
 <label id="plate"><input type="checkbox" id="buildplate_check" checked> Build plate check</label>
-<div id="nt" class="notower" hidden title="For prints sliced without a prime tower: after each tool change, the new tool purges this much filament into the bucket."><label><input type="checkbox" id="notower"> Notower: purge into the bucket after each tool change (no prime tower)</label><label class="poop"><input type="number" id="poop" min="0.1" max="100" step="0.1"> g per tool change</label><div class="warn">Needs a poop bucket fitted on the printer; a nozzle brush is recommended.</div></div>
+<div id="nt" class="notower" hidden title="For prints sliced without a prime tower: after each tool change, the new tool purges this much filament into the bucket."><label><input type="checkbox" id="notower"> Notower: purge into the bucket after each tool change (no prime tower)</label><label class="poop"><input type="number" id="poop" min="0.01" max="100" step="0.01"> g per tool change</label><div class="warn">Needs a poop bucket fitted on the printer; a nozzle brush is recommended.</div></div>
 <label id="tl" hidden><input type="checkbox" id="timelapse"> Timelapse <span class="dim" id="tlnote"></span></label></div>
 <div id="message"></div>
 </div>

@@ -187,7 +187,7 @@ def check_job():
     single = job_file("M109 S200\nT0\n; filament used [mm] = 5\n")
     assert send.notower_grams(send.read_job(single), {"on": True, "grams": 2}) is None
     os.remove(single)
-    assert send.start_command("; poop =\n" + HEADER, FOOTER + DENSITY).endswith(" CHAMBER=45 DENSITY1=1.27 DENSITY2=1.1 POOP=2")
+    assert send.start_command("; poop =\n" + HEADER, FOOTER + DENSITY).endswith(" CHAMBER=45 DENSITY1=1.27 DENSITY2=1.1 POOP=0.05")
     assert "POOP" not in send.start_command(HEADER, FOOTER + DENSITY)
     mapped = job_file("M190 S100\n" + MAPPED)
     job = send.read_job(mapped)
@@ -384,7 +384,7 @@ def check_session(url):
     session._work({"action": "read"})
     assert posts[-1]["kind"] == "state" and posts[-1]["mapping"] == {"1": "lane2", "2": "lane3"}
     assert [o["id"] for o in posts[-1]["options"]] == ["flow_calibration", "purge", "purge_line", "bed_leveling"]
-    assert posts[-1]["notower"] == {"on": False, "grams": 2.0}
+    assert posts[-1]["notower"] == {"on": False, "grams": send.POOP_GRAMS}
     Fake.state["objects"]["print_stats"]["state"] = "printing"
     session._work({"action": "apply", "mapping": {"1": "lane2", "2": "lane3"}, "options": {}})
     assert posts[-1]["kind"] == "error" and not session.done.is_set()
