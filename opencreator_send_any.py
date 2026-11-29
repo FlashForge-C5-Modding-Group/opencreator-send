@@ -213,6 +213,12 @@ def start_command(header, footer=""):
     for index in tools:
         if index != tool and _tool_value(temps, slots, index) > 0:
             command += " HOTEND%d=%g" % (index, _tool_value(temps, slots, index))
+    # After the first layer: what notower heats a tool to for its purge, so it
+    # doesn't purge at the hotter first-layer temperature and cool back down
+    print_temps = _slot_list(r"nozzle_temperature", footer, material_header)
+    for index in tools:
+        if _tool_value(print_temps, slots, index) > 0:
+            command += " PRINT_TEMP%d=%g" % (index, _tool_value(print_temps, slots, index))
     idle = _slot_list(r"idle_temperature", footer, material_header)
     for index in range(TOOL_COUNT):
         if _tool_value(idle, slots, index) > 0:

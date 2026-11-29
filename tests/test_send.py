@@ -43,6 +43,7 @@ MAPPED = """; filament used [mm] = 0,0,0,0,0,300
 ; filament_map = 1,2,3,4,1,3
 ; filament_nozzle_map = 0,1,2,3,0,2
 ; nozzle_temperature_initial_layer = 210,210,240,210,210,260
+; nozzle_temperature = 205,205,235,205,205,250
 ; idle_temperature = 0,0,0,0,0,170
 ; filament_density = 1.24,1.24,1.27,1.24,1.24,1.07
 """
@@ -196,7 +197,7 @@ def check_job():
     os.remove(mapped)
     command = send.start_command("M190 S100\n", MAPPED)
     assert command.startswith("C5_PRINT_START TOOL=2 HOTEND=260 BED=100 MATERIAL0=PLA MATERIAL1=PLA MATERIAL2=ASA"), command
-    assert " USED_TOOLS=2 IDLE2=170" in command, command
+    assert " USED_TOOLS=2 PRINT_TEMP2=250 IDLE2=170" in command, command
     four = job_file("M109 S220\n" + FOURCOLOUR)
     job = send.read_job(four)
     assert [(t["tool"], t["grams"]) for t in job["tools"]] == [(0, 1.0), (1, 2.0), (2, 3.0), (3, 4.0)], job["tools"]
