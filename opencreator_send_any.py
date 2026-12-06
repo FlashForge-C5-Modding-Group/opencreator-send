@@ -782,13 +782,7 @@ def view_state(snap, job, prefs=None):
         if saved_mapping.get(key) in available:
             mapping[key] = saved_mapping[key]
     temperatures = job.get("temperatures", {"bed": 0.0, "chamber": 0.0, "hotends": {}})
-    saved_temperatures = (prefs.get("temperatures") if prefs else {}) or {}
-    # chamber is never restored from prefs: it comes from the file each time
-    if "bed" in saved_temperatures:
-        temperatures["bed"] = saved_temperatures["bed"]
-    for key, value in (saved_temperatures.get("hotends") or {}).items():
-        if key in temperatures["hotends"]:
-            temperatures["hotends"][key] = value
+    # temperatures are never restored from prefs: they come from the file each time
     notower = None
     if len(job["tools"]) > 1:  # only a tool change has something to purge
         saved_notower = (prefs.get("notower") if prefs else {}) or {}
@@ -994,14 +988,11 @@ class SetupSession:
                 self.post(view_state(self.last_snapshot, self.job, self.prefs))
             else:
                 apply_setup(self.client, self.job, self.path, message)
-                # chamber is deliberately not remembered: it depends on the filament
-                # and the room, and last send's chamber shouldn't preheat this one
-                temperatures = dict(message.get("temperatures") or {})
-                temperatures.pop("chamber", None)
+                # temperatures are deliberately not remembered: they belong to the
+                # filament and the file, so each send starts from the sliced values
                 remembered = {"timelapse": message.get("timelapse"),
                               "options": message.get("options") or {},
-                              "mapping": message.get("mapping") or {},
-                              "temperatures": temperatures}
+                              "mapping": message.get("mapping") or {}}
                 if message.get("notower") is not None:  # single-tool sends don't offer it
                     remembered["notower"] = message["notower"]
                 self.prefs.save(**remembered)
