@@ -125,7 +125,7 @@ def reset():
             "AFC_lane lane2": lane("lane2", "extruder1", "PLA+", "#0000FF", 1),
             "AFC_lane lane3": lane("lane3", "extruder2", "PETG", "#00FF00", 2),
             "AFC_lane lane4": lane("lane4", "extruder3", "ABS", "#000000", 3, filled=False),
-            "output_pin purge": {"value": 1.0}, "output_pin flow_calibration": {"value": 0.0},
+            "output_pin purge": {"value": 1.0},
             "output_pin purge_line": {"value": 1.0}, "output_pin bed_leveling": {"value": 1.0},
         },
         "timelapse": {"enabled": False, "mode": "layermacro"},
@@ -214,9 +214,9 @@ def check_flow(url):
     path = job_file()
     job = send.read_job(path)
     snap = client.snapshot()
-    assert snap["switches"] == {"flow_calibration": False, "purge": True, "purge_line": True, "bed_leveling": True}
+    assert snap["switches"] == {"purge": True, "purge_line": True, "bed_leveling": True}
     same = {"mapping": send.current_mapping(snap, job["tools"]),
-            "options": {"flow_calibration": False, "purge": True, "purge_line": True, "bed_leveling": True, "buildplate_check": True},
+            "options": {"purge": True, "purge_line": True, "bed_leveling": True, "buildplate_check": True},
             "timelapse": False}
     send.apply_setup(client, job, path, same)
     assert contents(path) == HEADER + FOOTER and not Fake.state["scripts"] and not Fake.state["timelapse_posts"]
@@ -224,14 +224,14 @@ def check_flow(url):
 
     # options for this print, timelapse added, a swap of lanes
     request = {"mapping": {"1": "lane3", "2": "lane2"},
-               "options": {"flow_calibration": True, "purge": False, "purge_line": True, "bed_leveling": True, "buildplate_check": False},
+               "options": {"purge": False, "purge_line": True, "bed_leveling": True, "buildplate_check": False},
                "temperatures": {"bed": 65, "chamber": 50, "hotends": {"1": 245, "2": 235}},
                "timelapse": True}
     send.apply_setup(client, job, path, request)
     text = contents(path)
     lines = text.split("\n")
     assert lines[0] == send.NOTE and lines[1].startswith("C5_PRINT_START TOOL=1 HOTEND=240")
-    for part in ("FLOW_CALIBRATION=1", "PURGE=0", "BUILDPLATE_CHECK=0", "USED_TOOLS=1,2", "MATERIAL1=PETG",
+    for part in ("PURGE=0", "BUILDPLATE_CHECK=0", "USED_TOOLS=1,2", "MATERIAL1=PETG",
                  "BED=65", "CHAMBER=50", "HOTEND1=245", "HOTEND2=235"):
         assert part in lines[1], part
     assert "PURGE_LINE" not in lines[1] and "BED_LEVELING" not in lines[1]
@@ -384,7 +384,7 @@ def check_session(url):
     session.window = Window()
     session._work({"action": "read"})
     assert posts[-1]["kind"] == "state" and posts[-1]["mapping"] == {"1": "lane2", "2": "lane3"}
-    assert [o["id"] for o in posts[-1]["options"]] == ["flow_calibration", "purge", "purge_line", "bed_leveling"]
+    assert [o["id"] for o in posts[-1]["options"]] == ["purge", "purge_line", "bed_leveling"]
     assert posts[-1]["notower"] == {"on": False, "grams": send.POOP_GRAMS}
     Fake.state["objects"]["print_stats"]["state"] = "printing"
     session._work({"action": "apply", "mapping": {"1": "lane2", "2": "lane3"}, "options": {}})
@@ -426,7 +426,9 @@ def main():
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Fake)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     url = "http://127.0.0.1:%d" % server.server_address[1]
-    if len(sys.argv) > 1:
+    # A firmware path can be passed when run directly; under pytest argv[1]
+    # is a pytest option, not a file.
+    if len(sys.argv) > 1 and os.path.isfile(sys.argv[1]):
         check_command_matches_firmware(sys.argv[1])
     check_job()
     check_flow(url)
@@ -437,4 +439,5 @@ def main():
     print("all passed")
 
 
-main()
+if __name__ == "__main__":
+    main()

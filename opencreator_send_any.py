@@ -34,7 +34,6 @@ POOP_LINE = re.compile(r"^[ \t]*;?[ \t]*poop[ \t]*=[ \t]*([0-9]*\.?[0-9]+)?[ \t]
 POOP_GRAMS = 0.05
 # switch, C5_PRINT_START parameter, label
 OPTIONS = (
-    ("flow_calibration", "FLOW_CALIBRATION", "Flow calibration"),
     ("purge", "PURGE", "Purge into bucket"),
     ("purge_line", "PURGE_LINE", "Purge line"),
     ("purge_line_all_tools", "PURGE_LINE_ALL_TOOLS", "Purge line for every tool"),
