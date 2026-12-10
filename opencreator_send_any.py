@@ -6,7 +6,7 @@
 # name = "OpenCreator Send"
 # description = "Print setup for the Creator 5 / 5 Pro on OpenCreator CFW: map filaments to AFC lanes and set print start options and timelapse for one print."
 # author = "OpenCreator"
-# version = "0.3.0"
+# version = "0.3.1"
 # ///
 import json
 import os
@@ -528,6 +528,13 @@ class Moonraker:
         except (OSError, ValueError) as error:
             raise SetupError("Can't reach the printer: %s" % error)
 
+    def info(self):
+        """Klipper's own info: hostname is the name Fluidd and Mainsail show."""
+        try:
+            return self._call("/printer/info") or {}
+        except SetupError:
+            return {}
+
     def query(self, names):
         path = "/printer/objects/query?" + "&".join(urllib.parse.quote(name) for name in names)
         return self._call(path)["status"]
@@ -553,6 +560,7 @@ class Moonraker:
         self._call("/machine/timelapse/settings?enabled=True&mode=layermacro", {})
 
     def snapshot(self):
+        info = self.info()
         objects = self._call("/printer/objects/list")["objects"]
         pins = {switch: "output_pin " + switch for switch, _, _ in OPTIONS if "output_pin " + switch in objects}
         wanted = ["webhooks", "print_stats", "idle_timeout", "AFC"]
@@ -568,17 +576,18 @@ class Moonraker:
                         break
             details = self.query(list(names.values())) if names else {}
             for lane, obj in names.items():
-                info = details.get(obj) or {}
-                maps = info.get("map") or []
+                lane_info = details.get(obj) or {}
+                maps = lane_info.get("map") or []
                 lanes.append({
                     "name": lane,
-                    "extruder": info.get("extruder") or "",
-                    "material": info.get("material") or "",
-                    "colour": info.get("color") or "",
-                    "filled": bool(info.get("prep") or info.get("load") or info.get("tool_loaded")),
+                    "extruder": lane_info.get("extruder") or "",
+                    "material": lane_info.get("material") or "",
+                    "colour": lane_info.get("color") or "",
+                    "filled": bool(lane_info.get("prep") or lane_info.get("load") or lane_info.get("tool_loaded")),
                     "maps": [maps] if isinstance(maps, str) else list(maps),
                 })
         return {
+            "device": info.get("hostname") or urllib.parse.urlsplit(self.base).hostname or "",
             "klippy": (status.get("webhooks") or {}).get("state", ""),
             "state": (status.get("print_stats") or {}).get("state", ""),
             "busy": (status.get("idle_timeout") or {}).get("state") == "Printing",
@@ -788,6 +797,7 @@ def view_state(snap, job, prefs=None):
         notower = {"on": bool(saved_notower.get("on")), "grams": saved_notower.get("grams") or POOP_GRAMS}
     return {
         "kind": "state",
+        "device": snap.get("device") or "",
         "blocked": blocked_reason(snap),
         "printing": is_printing(snap),
         "queue_uploads": snap["queue_uploads"],
@@ -813,6 +823,7 @@ body{margin:0;padding:0;font:14px/1.45 Inter,ui-sans-serif,system-ui,-apple-syst
 body:before{content:"";position:fixed;inset:0;z-index:-1;pointer-events:none;background:radial-gradient(circle at 8% 0%,color-mix(in srgb,var(--orca-accent,#5865e8) 16%,transparent),transparent 36%),radial-gradient(circle at 100% 30%,color-mix(in srgb,#20b8a6 12%,transparent),transparent 34%)}
 .wrap{width:min(1080px,100%);margin:0 auto;padding:24px 20px 12px;flex:1}
 h1{font-size:25px;line-height:1.15;margin:0 0 6px;overflow-wrap:anywhere;font-weight:750;letter-spacing:-.035em}
+.eyebrow{font-size:11px;font-weight:750;letter-spacing:.11em;text-transform:uppercase;opacity:.6;margin:0 0 5px;overflow-wrap:anywhere}
 h2{font-size:11px;margin:0;opacity:.58;letter-spacing:.11em;text-transform:uppercase;font-weight:750}
 .hero{display:flex;gap:20px;align-items:center;padding:22px;border:1px solid color-mix(in srgb,var(--orca-accent,#5865e8) 18%,transparent);border-radius:20px;background:linear-gradient(135deg,color-mix(in srgb,var(--orca-accent,#5865e8) 13%,transparent),color-mix(in srgb,currentColor 3%,transparent));box-shadow:0 14px 38px #18213a12}
 .hero-art{flex:0 0 auto;display:grid;place-items:center;width:106px;height:106px;border-radius:18px;color:var(--orca-accent,#5865e8);background:color-mix(in srgb,var(--orca-accent,#5865e8) 10%,transparent)}
@@ -846,7 +857,7 @@ button.main:disabled{opacity:.45;box-shadow:none}button:disabled{opacity:.45;cur
 @media(max-width:700px){.wrap{padding:14px 12px 8px}.hero{padding:16px;gap:14px}.hero-art,.hero img{width:76px;height:76px}.hero-art svg{width:56px;height:56px}h1{font-size:21px}.section-head{align-items:flex-start;flex-direction:column}.machine{align-self:center}.lane-row{grid-template-columns:1fr auto auto;gap:8px}.lane-row>.lane-tool{grid-column:1;grid-row:1}.lane-row>.grams{grid-column:2;grid-row:1}.lane-row>.dot{grid-column:3;grid-row:1}.lane-row>.lane-arrow{display:none}.lane-row>div:nth-child(4){grid-column:1/-1;grid-row:2}.card{padding:14px}.feet{padding:12px}.feet .gap{display:none}}
 </style></head><body>
 <div class="wrap">
-<div class="hero"><div class="hero-art"><img id="thumb" hidden alt=""><svg id="hero-tool" viewBox="0 0 80 80" aria-hidden="true"><path d="M22 10h36v12H22z" fill="currentColor" opacity=".32"/><path d="M27 22h26v25l-7 11h-12l-7-11z" fill="none" stroke="currentColor" stroke-width="4" stroke-linejoin="round"/><path d="M34 58h12l-6 14z" fill="currentColor"/><path d="M15 31h8M57 31h8M17 42h7M56 42h7" stroke="currentColor" stroke-width="3" stroke-linecap="round" opacity=".55"/><circle cx="40" cy="34" r="5" fill="currentColor" opacity=".5"/></svg></div><div><h1 id="name"></h1><div class="dim" id="facts"></div><div class="pill" id="status">Reading the printer...</div></div></div>
+<div class="hero"><div class="hero-art"><img id="thumb" hidden alt=""><svg id="hero-tool" viewBox="0 0 80 80" aria-hidden="true"><path d="M22 10h36v12H22z" fill="currentColor" opacity=".32"/><path d="M27 22h26v25l-7 11h-12l-7-11z" fill="none" stroke="currentColor" stroke-width="4" stroke-linejoin="round"/><path d="M34 58h12l-6 14z" fill="currentColor"/><path d="M15 31h8M57 31h8M17 42h7M56 42h7" stroke="currentColor" stroke-width="3" stroke-linecap="round" opacity=".55"/><circle cx="40" cy="34" r="5" fill="currentColor" opacity=".5"/></svg></div><div><div class="eyebrow" id="device"></div><h1 id="name"></h1><div class="dim" id="facts"></div><div class="pill" id="status">Reading the printer...</div></div></div>
 <div id="mapbox" class="card" hidden><div class="section-head"><h2>Filament to lane</h2><div class="machine" id="machine" aria-label="Toolchanger"></div></div><div id="map" class="lane-grid"></div></div>
 <div class="card"><h2>This print only</h2><div id="temperatures" class="tempgrid"></div><div id="options"></div>
 <label id="plate"><input type="checkbox" id="buildplate_check" checked> Build plate check</label>
@@ -861,7 +872,7 @@ const job=__JOB__;const $=id=>document.getElementById(id);let view=null,mapping=
 const send=m=>window.orca.postMessage(m);
 const text=(tag,value,cls)=>{const e=document.createElement(tag);e.textContent=value;if(cls)e.className=cls;return e};
 const dot=c=>{const s=document.createElement('span');s.className='dot';if(/^#?[0-9a-f]{3,8}$/i.test(c||''))s.style.background=c[0]=='#'?c:'#'+c;return s};
-$('name').textContent=job.name;
+$('name').textContent=job.name;$('device').textContent=job.device||'';
 $('facts').textContent=[job.time,job.tools.map(t=>'T'+t.tool+' '+t.material).join(', ')].filter(Boolean).join(' | ');
 $('hero-tool').toggleAttribute('hidden',!!job.thumbnail);if(job.thumbnail){$('thumb').src='data:image/png;base64,'+job.thumbnail;$('thumb').hidden=false}
 function problems(){const out=[];if(!view)return ['-'];if(view.blocked)out.push(view.blocked);
@@ -888,7 +899,7 @@ function draw(){if(!view)return;$('mapbox').hidden=!view.afc||view.bypass||!job.
  $('apply').disabled=busy||bad.length>0;for(const id of ['refresh','auto','cancel','skip'])$(id).disabled=busy;
  $('auto').hidden=$('mapbox').hidden}
 function addTemp(box,key,label,value,min,max){const l=document.createElement('label');l.textContent=label+' (°C)';const i=document.createElement('input');i.type='number';i.min=min;i.max=max;i.step=1;i.value=value;i.dataset.temp=key;l.append(i);box.append(l)}
-function load(state){view=state;mapping=Object.assign({},state.mapping);
+function load(state){view=state;mapping=Object.assign({},state.mapping);if(state.device)$('device').textContent=state.device;
  $('status').textContent='Printer: '+(state.state||'unknown');const box=$('options');box.textContent='';
  const grid=$('temperatures'),temps=state.temperatures;grid.textContent='';
  addTemp(grid,'bed','Bed',temps.bed,0,120);if(state.chamber)addTemp(grid,'chamber','Chamber',temps.chamber,0,100);
@@ -1029,6 +1040,7 @@ if orca is not None:
                 return orca.ExecutionResult.skipped("No working file or printer address.")
             try:
                 job = read_job(path, ctx.output_name or "")
+                job["device"] = urllib.parse.urlsplit(address if "://" in address else "http://" + address).hostname or address
                 session = SetupSession(Moonraker(address, str(get("printhost_apikey") or "")), job, path)
                 session.window = orca.host.ui.create_window(
                     html=page_html(job), title="OpenCreator Send", width=860, height=900,

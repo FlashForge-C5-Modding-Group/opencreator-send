@@ -80,7 +80,9 @@ class Fake(http.server.BaseHTTPRequestHandler):
         s = Fake.state
         s.setdefault("keys", []).append(self.headers.get("X-Api-Key"))
         parts = urllib.parse.urlsplit(self.path)
-        if parts.path == "/printer/objects/list":
+        if parts.path == "/printer/info":
+            self._reply({"hostname": s.get("hostname", "flashforge"), "state": "ready"})
+        elif parts.path == "/printer/objects/list":
             self._reply({"objects": list(s["objects"])})
         elif parts.path == "/printer/objects/query":
             names = [urllib.parse.unquote(p) for p in parts.query.split("&")]
@@ -214,6 +216,8 @@ def check_flow(url):
     path = job_file()
     job = send.read_job(path)
     snap = client.snapshot()
+    assert snap["device"] == "flashforge"
+    assert send.view_state(snap, job)["device"] == "flashforge"
     assert snap["switches"] == {"purge": True, "purge_line": True, "bed_leveling": True}
     same = {"mapping": send.current_mapping(snap, job["tools"]),
             "options": {"purge": True, "purge_line": True, "bed_leveling": True, "buildplate_check": True},
