@@ -34,6 +34,8 @@ FOOTER = """; filament used [mm] = 0.00,120.00,50.00
 ; estimated printing time (normal mode) = 1h 2m
 """
 DENSITY = "; filament_density = 1.24,1.27,1.1\n"
+RETRACTS = ("; filament_retract_length_toolchange = nil,nil,2.5\n"
+            "; retract_length_toolchange = 3,3,3,3\n")
 # Six filament slots; only slot 5 prints, on tool 2 (filament_nozzle_map is
 # 0-based, filament_map 1-based)
 MAPPED = """; filament used [mm] = 0,0,0,0,0,300
@@ -160,7 +162,8 @@ def check_command_matches_firmware(firmware):
                            (HEADER, FOOTER + DENSITY + "; poop = 3\n"), ("; poop=0\n" + HEADER, FOOTER + DENSITY),
                            ("; poop=2\nM109 S220\n", "; filament used [mm] = 0,0,30\n" + DENSITY),
                            ("M190 S100\n", MAPPED), ("; poop=1\nM109 S255\nM191 S40\n", MAPPED),
-                           ("M109 S220\n", FOURCOLOUR)]:
+                           ("M109 S220\n", FOURCOLOUR),
+                           ("; poop=0.05\n" + HEADER, FOOTER + DENSITY + RETRACTS), (HEADER, FOOTER + RETRACTS)]:
         assert send.start_command(header, footer) == scope["creator5_start_command"](header, footer), (header[:40], footer[:40])
     # what the plugin writes is what the firmware reads: a notower file it leaves to the firmware
     path = job_file("; poop=5\n" + HEADER + FOOTER + DENSITY)
@@ -192,6 +195,9 @@ def check_job():
     os.remove(single)
     assert send.start_command("; poop =\n" + HEADER, FOOTER + DENSITY).endswith(" CHAMBER=45 DENSITY1=1.27 DENSITY2=1.1 POOP=0.05")
     assert "POOP" not in send.start_command(HEADER, FOOTER + DENSITY)
+    assert send.start_command("; poop=0.05\n" + HEADER, FOOTER + DENSITY + RETRACTS).endswith(
+        " DENSITY1=1.27 DENSITY2=1.1 RETRACT1=3 RETRACT2=2.5 POOP=0.05")
+    assert "RETRACT" not in send.start_command(HEADER, FOOTER + RETRACTS)
     mapped = job_file("M190 S100\n" + MAPPED)
     job = send.read_job(mapped)
     assert job["tools"] == [{"tool": 2, "material": "ASA", "colour": "#CC3333", "grams": 9.5}], job["tools"]

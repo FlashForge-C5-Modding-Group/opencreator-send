@@ -249,13 +249,33 @@ def file_poop(*sources):
 
 
 def notower_parameters(grams, tools, *sources):
-    """The DENSITY<n>=... POOP=<grams> tail of C5_PRINT_START for a notower print."""
+    """The DENSITY<n>=... RETRACT<n>=... POOP=<grams> tail of C5_PRINT_START for a
+    notower print."""
     density = _slot_list(r"filament_density", *sources)
     _, slots = _tool_slots(*sources)
     parameters = {"DENSITY%d" % index: _tool_value(density, slots, index) for index in tools
                   if _tool_value(density, slots, index) > 0}
+    for index, value in sorted(toolchange_retracts(tools, slots, *sources).items()):
+        parameters["RETRACT%d" % index] = value
     parameters["POOP"] = grams
     return parameters
+
+
+def toolchange_retracts(tools, slots, *sources):
+    """Each used tool's tool-change retraction, which Orca pushes back out after a
+    tool change; notower pulls back the same so the push only refills the nozzle.
+    The filament's override, else the extruder's. Like creator5_toolchange_retracts
+    in Kalico's virtual_sdcard.py."""
+    override = _slot_list(r"filament_retract_length_toolchange", *sources)
+    extruder = _slot_list(r"retract_length_toolchange", *sources)
+    retracts = {}
+    for index in tools:
+        value = _tool_value(override, slots, index)
+        if value <= 0 and index < len(extruder):
+            value = extruder[index]
+        if value > 0:
+            retracts[index] = value
+    return retracts
 
 
 def notower_grams(job, requested):
