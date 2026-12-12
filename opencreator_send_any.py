@@ -632,7 +632,7 @@ def blocked_reason(snap):
     if snap["klippy"] != "ready":
         return "Klipper isn't ready. Wait for it to connect, or restart it on the printer."
     if is_printing(snap):
-        return "The printer is busy. Send this file once the current print finishes."
+        return "The printer is busy."
     if snap["afc_error"]:
         return "AFC has an error. Clear it on the printer first."
     return ""
@@ -646,7 +646,13 @@ def lane_for_tool(snap, tool):
 
 
 def current_mapping(snap, tools):
-    return {str(t["tool"]): lane_for_tool(snap, t["tool"]) for t in tools}
+    """The lane each tool is on now. An empty lane doesn't count: the tool is left unchosen."""
+    filled = {lane["name"] for lane in snap["lanes"] if lane["filled"]}
+    mapping = {}
+    for tool in tools:
+        name = lane_for_tool(snap, tool["tool"])
+        mapping[str(tool["tool"])] = name if name in filled else None
+    return mapping
 
 
 def _rgb(colour):
@@ -659,11 +665,34 @@ def _rgb(colour):
         return None
 
 
+def _lab(colour):
+    """sRGB to CIE L*a*b* (D65), so distances match what the eye sees."""
+    rgb = _rgb(colour)
+    if rgb is None:
+        return None
+
+    def linear(value):
+        value /= 255.0
+        return value / 12.92 if value <= 0.04045 else ((value + 0.055) / 1.055) ** 2.4
+
+    r, g, b = (linear(v) for v in rgb)
+    x = (0.4124 * r + 0.3576 * g + 0.1805 * b) / 0.95047
+    y = 0.2126 * r + 0.7152 * g + 0.0722 * b
+    z = (0.0193 * r + 0.1192 * g + 0.9505 * b) / 1.08883
+
+    def f(t):
+        return t ** (1 / 3) if t > 0.008856 else 7.787 * t + 16 / 116
+
+    fx, fy, fz = f(x), f(y), f(z)
+    return (116 * fy - 16, 500 * (fx - fy), 200 * (fy - fz))
+
+
 def _distance(a, b):
-    a, b = _rgb(a), _rgb(b)
-    if a is None or b is None:
+    """CIE76 colour difference. Unknown colours count as far apart."""
+    la, lb = _lab(a), _lab(b)
+    if la is None or lb is None:
         return 500.0
-    return sum((x - y) ** 2 for x, y in zip(a, b)) ** 0.5
+    return sum((x - y) ** 2 for x, y in zip(la, lb)) ** 0.5
 
 
 def _same_material(a, b):
@@ -672,17 +701,36 @@ def _same_material(a, b):
 
 
 def auto_mapping(snap, tools):
-    """The closest loaded lane for each tool: the material first, then the colour."""
+    """The best loaded lane for each tool: the same material first, then the closest colour.
+    When a lane can feed only one tool, the whole set is compared, not one tool at a time."""
+    from itertools import permutations
+
     free = [lane for lane in snap["lanes"] if lane["filled"]]
     mapping = current_mapping(snap, tools)
-    for tool in tools:
-        if not free:
-            break
-        best = min(free, key=lambda lane: (not _same_material(tool["material"], lane["material"]),
-                                           _distance(tool["colour"], lane["colour"])))
-        mapping[str(tool["tool"])] = best["name"]
-        if not snap["share"]:
-            free.remove(best)
+    if not free:
+        return mapping
+
+    def cost(tool, lane):
+        return (0 if _same_material(tool["material"], lane["material"]) else 1000) + \
+            _distance(tool["colour"], lane["colour"])
+
+    if snap["share"] or len(free) < len(tools):
+        for tool in tools:
+            if not free:
+                break
+            best = min(free, key=lambda lane: cost(tool, lane))
+            mapping[str(tool["tool"])] = best["name"]
+            if not snap["share"]:
+                free.remove(best)
+        return mapping
+
+    best_total, best_pick = None, None
+    for pick in permutations(free, len(tools)):
+        total = sum(cost(tool, lane) for tool, lane in zip(tools, pick))
+        if best_total is None or total < best_total:
+            best_total, best_pick = total, pick
+    for tool, lane in zip(tools, best_pick):
+        mapping[str(tool["tool"])] = lane["name"]
     return mapping
 
 
@@ -737,6 +785,18 @@ def job_overrides(snap, options):
     return overrides
 
 
+def settle_mapping(client, tools, mapping, tries=6, pause=0.5):
+    """SET_MAP is applied by the printer a moment later, so read again for a short while
+    before deciding the mapping didn't take."""
+    snap = client.snapshot()
+    for _ in range(tries):
+        if all(lane_for_tool(snap, tool["tool"]) == mapping[str(tool["tool"])] for tool in tools):
+            return snap
+        time.sleep(pause)
+        snap = client.snapshot()
+    return snap
+
+
 def apply_setup(client, job, path, request):
     """Everything on the printer goes first, and the file changes last, so a failure
     leaves the job as Orca made it. Map changes stay on the printer, as they do from
@@ -773,7 +833,7 @@ def apply_setup(client, job, path, request):
             client.enable_timelapse()
         client.script(lines)
         if lines:
-            after = client.snapshot()
+            after = settle_mapping(client, tools, mapping)
             for tool in tools:
                 if lane_for_tool(after, tool["tool"]) != mapping[str(tool["tool"])]:
                     raise SetupError("The printer didn't take the mapping for T%d. Nothing was changed in the file." % tool["tool"])
@@ -784,7 +844,7 @@ def apply_setup(client, job, path, request):
             os.remove(prepared)
 
 
-def view_state(snap, job, prefs=None):
+def view_state(snap, job, prefs=None, printer=None):
     settings = snap["timelapse"]
     saved_options = (prefs.get("options") if prefs else {}) or {}
     options = []
@@ -830,6 +890,8 @@ def view_state(snap, job, prefs=None):
         "mapping": mapping,
         "temperatures": temperatures,
         "options": options,
+        "buildplate_check": bool(prefs.get("buildplate_check", True)) if prefs else True,
+        "printer": printer or {},
         "timelapse": timelapse_state,
         "notower": notower,
     }
@@ -838,108 +900,217 @@ def view_state(snap, job, prefs=None):
 # --- the window
 
 PAGE = r"""<!doctype html><html><head><meta charset="utf-8"><style>
-*{box-sizing:border-box}[hidden]{display:none!important}
-body{margin:0;padding:0;font:14px/1.45 Inter,ui-sans-serif,system-ui,-apple-system,Segoe UI,sans-serif;background:var(--orca-bg,#f2f5fa);color:var(--orca-fg,#202938);display:flex;flex-direction:column;min-height:100vh}
-body:before{content:"";position:fixed;inset:0;z-index:-1;pointer-events:none;background:radial-gradient(circle at 8% 0%,color-mix(in srgb,var(--orca-accent,#5865e8) 16%,transparent),transparent 36%),radial-gradient(circle at 100% 30%,color-mix(in srgb,#20b8a6 12%,transparent),transparent 34%)}
-.wrap{width:min(1080px,100%);margin:0 auto;padding:24px 20px 12px;flex:1}
-h1{font-size:25px;line-height:1.15;margin:0 0 6px;overflow-wrap:anywhere;font-weight:750;letter-spacing:-.035em}
-.eyebrow{font-size:11px;font-weight:750;letter-spacing:.11em;text-transform:uppercase;opacity:.6;margin:0 0 5px;overflow-wrap:anywhere}
-h2{font-size:11px;margin:0;opacity:.58;letter-spacing:.11em;text-transform:uppercase;font-weight:750}
-.hero{display:flex;gap:20px;align-items:center;padding:22px;border:1px solid color-mix(in srgb,var(--orca-accent,#5865e8) 18%,transparent);border-radius:20px;background:linear-gradient(135deg,color-mix(in srgb,var(--orca-accent,#5865e8) 13%,transparent),color-mix(in srgb,currentColor 3%,transparent));box-shadow:0 14px 38px #18213a12}
-.hero-art{flex:0 0 auto;display:grid;place-items:center;width:106px;height:106px;border-radius:18px;color:var(--orca-accent,#5865e8);background:color-mix(in srgb,var(--orca-accent,#5865e8) 10%,transparent)}
-.hero-art svg{width:76px;height:76px}.hero img{width:106px;height:106px;object-fit:contain;border-radius:14px;border:1px solid #0001;background:#fff}
-.dim{opacity:.64;font-size:12px;line-height:1.55}.hero .dim{font-size:13px}
-.card{border:1px solid color-mix(in srgb,currentColor 8%,transparent);border-radius:16px;padding:18px;margin-top:16px;background:color-mix(in srgb,var(--orca-bg,#fff) 88%,transparent);box-shadow:0 8px 24px #18213a09;backdrop-filter:blur(12px)}
-.section-head{display:flex;align-items:center;justify-content:space-between;gap:16px;margin-bottom:14px}
-.machine{display:flex;align-items:flex-end;justify-content:flex-end;gap:8px;padding:3px 0}
-.head-slot{--tool:#8792a2;display:flex;flex-direction:column;align-items:center;min-width:50px;padding:5px 4px;border-radius:10px;color:#8792a2;opacity:.48;transition:transform .18s,opacity .18s,background .18s}
-.head-slot svg{width:38px;height:48px}.head-slot.used{opacity:1;color:var(--tool);background:color-mix(in srgb,var(--tool) 10%,transparent);transform:translateY(-3px)}
-.head-slot .head-id{margin-top:-3px;font-size:11px;font-weight:800;color:var(--orca-fg,#202938)}
-.head-slot .head-lane{max-width:62px;overflow:hidden;text-overflow:ellipsis;font-size:9px;white-space:nowrap;opacity:.72}
-.lane-grid{display:grid;gap:10px}.lane-row{display:grid;grid-template-columns:minmax(140px,1fr) auto auto minmax(210px,1.25fr) auto;align-items:center;gap:12px;padding:11px 12px;border:1px solid color-mix(in srgb,currentColor 7%,transparent);border-radius:12px;background:color-mix(in srgb,currentColor 2.5%,transparent)}
-.lane-tool{display:flex;align-items:center;gap:8px;font-weight:700}.lane-material{font-size:11px;opacity:.58}.lane-arrow{opacity:.35}
-.dot{display:inline-block;flex:0 0 auto;width:12px;height:12px;border-radius:50%;border:1px solid #0002;box-shadow:0 0 0 3px color-mix(in srgb,currentColor 5%,transparent)}
-select{width:100%;padding:9px 10px;background:var(--orca-bg,#fff);color:inherit;border:1px solid color-mix(in srgb,currentColor 13%,transparent);border-radius:9px;font-size:13px;outline:none}
-select:focus,input:focus{border-color:var(--orca-accent,#5865e8);box-shadow:0 0 0 3px color-mix(in srgb,var(--orca-accent,#5865e8) 13%,transparent)}
-label{display:flex;align-items:center;gap:8px;padding:6px 0;cursor:pointer;font-size:13px}label input{vertical-align:-1px}input[type=checkbox]{width:15px;height:15px;accent-color:var(--orca-accent,#5865e8)}
-.tempgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(125px,1fr));gap:10px;margin:0 0 12px}
-.tempgrid label{display:block;padding:10px 11px;border:1px solid color-mix(in srgb,currentColor 7%,transparent);border-radius:11px;background:color-mix(in srgb,currentColor 2.5%,transparent);font-size:11px;font-weight:650;opacity:.8}
-.tempgrid input{width:100%;margin-top:5px;padding:7px 8px;background:var(--orca-bg,#fff);color:inherit;border:1px solid color-mix(in srgb,currentColor 12%,transparent);border-radius:8px;font-size:16px;font-weight:650;outline:none}
-.pill{display:inline-flex;align-items:center;gap:6px;padding:4px 11px;border-radius:20px;font-size:12px;font-weight:750;margin-top:10px;background:color-mix(in srgb,var(--orca-accent,#2a7) 16%,transparent);color:color-mix(in srgb,var(--orca-accent,#2a7) 60%,var(--orca-fg,#202938))}
-.pill:before{content:"";width:6px;height:6px;border-radius:50%;background:currentColor;box-shadow:0 0 0 3px color-mix(in srgb,currentColor 12%,transparent)}
-.warn{color:#b86e00}.bad{color:#d03030}#message{min-height:20px;margin-top:12px;font-size:13px;line-height:1.55}#status{font-weight:650}
-.feet{display:flex;gap:9px;padding:14px 20px;justify-content:flex-end;align-items:center;flex-wrap:wrap;border-top:1px solid color-mix(in srgb,currentColor 8%,transparent);background:color-mix(in srgb,var(--orca-bg,#fff) 86%,transparent);backdrop-filter:blur(16px);position:sticky;bottom:0}.feet .gap{flex:1}
-button{padding:9px 16px;cursor:pointer;border:1px solid color-mix(in srgb,currentColor 12%,transparent);border-radius:9px;background:var(--orca-bg,#fff);color:inherit;font-size:13px;font-weight:650;transition:transform .12s,filter .12s,box-shadow .12s}
-button.main{padding:10px 20px;background:linear-gradient(135deg,var(--orca-accent,#5865e8),color-mix(in srgb,var(--orca-accent,#5865e8) 72%,#20b8a6));color:#fff;border:0;box-shadow:0 5px 14px color-mix(in srgb,var(--orca-accent,#5865e8) 24%,transparent)}
-button.main:disabled{opacity:.45;box-shadow:none}button:disabled{opacity:.45;cursor:default}button:not(:disabled):hover{filter:brightness(1.06);transform:translateY(-1px)}
-.toolname{font-weight:700}.grams{opacity:.55;font-size:11px;white-space:nowrap}
-.notower{display:flex;align-items:center;column-gap:14px;flex-wrap:wrap}.notower .poop{opacity:.85;flex-basis:100%;padding:2px 0 4px 23px}.notower .poop input{width:72px;padding:5px 7px;background:var(--orca-bg,#fff);color:inherit;border:1px solid color-mix(in srgb,currentColor 12%,transparent);border-radius:7px;font-size:13px;outline:none}.notower .warn{flex-basis:100%;font-size:12px;padding:0 0 6px 23px}
-@media(max-width:700px){.wrap{padding:14px 12px 8px}.hero{padding:16px;gap:14px}.hero-art,.hero img{width:76px;height:76px}.hero-art svg{width:56px;height:56px}h1{font-size:21px}.section-head{align-items:flex-start;flex-direction:column}.machine{align-self:center}.lane-row{grid-template-columns:1fr auto auto;gap:8px}.lane-row>.lane-tool{grid-column:1;grid-row:1}.lane-row>.grams{grid-column:2;grid-row:1}.lane-row>.dot{grid-column:3;grid-row:1}.lane-row>.lane-arrow{display:none}.lane-row>div:nth-child(4){grid-column:1/-1;grid-row:2}.card{padding:14px}.feet{padding:12px}.feet .gap{display:none}}
+*{box-sizing:border-box}
+:root{--bg:#0e0e0e;--panel:#1b1b1b;--card:#1b1b1b;--card2:#232323;--line:#2c2c2c;--text:#f4f4f2;--muted:#8d8d8d;--lime:#c3ff2f;--ink:#0e0e0e;--bad:#ff8a7a;--warn:#f2c14e}
+html,body{height:100%}
+body{margin:0;padding:0;font:14px/1.45 "Outfit",system-ui,-apple-system,"Segoe UI",sans-serif;background:var(--bg);color:var(--text);display:flex;flex-direction:column;height:100vh;overflow:hidden}
+.wrap{padding:20px 32px 4px;flex:1 1 auto;min-height:0;overflow-y:auto}
+.head h1{font-size:26px;font-weight:700;letter-spacing:-.02em;margin:0}
+.head .sub{color:var(--muted);font-size:13px;margin:0 0 12px}
+.card.job{display:flex;gap:14px;align-items:center;background:var(--card);border-radius:18px;padding:12px}
+.thumbbox{width:88px;height:88px;border-radius:14px;background:#fff;display:grid;place-items:center;flex:none;overflow:hidden;color:#9aa3b5;font-size:28px}
+.thumbbox img{width:100%;height:100%;object-fit:contain}
+.info{min-width:0;flex:1}
+.jobname{font-size:17px;font-weight:600;overflow-wrap:anywhere}
+.chips{display:flex;gap:8px;margin-top:10px;flex-wrap:wrap}
+.chip{border-radius:999px;background:var(--card2);padding:5px 12px;font-size:12px;color:var(--text)}
+.chip.lime{background:var(--lime);color:var(--ink);font-weight:600}
+.sec{margin-top:12px}
+.sechead{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:8px}
+.sechead h2{margin:0;font-size:13px;font-weight:600;color:var(--muted);flex:none}
+.link{background:none;border:0;color:var(--lime);font:inherit;font-size:13px;font-weight:600;cursor:pointer;padding:0}
+.prow{display:flex;gap:10px}
+.pcard{flex:1;display:flex;align-items:center;gap:12px;background:var(--card);border-radius:18px;padding:10px 16px}
+.pcard b{display:block;font-size:15px;font-weight:600}
+.pcard small{color:var(--muted);font-size:12px}
+.dot{width:10px;height:10px;border-radius:50%;background:var(--lime);box-shadow:0 0 0 4px #c3ff2f22;flex:none}
+.badge{margin-left:auto;font-size:12px;font-weight:600;background:var(--card2);color:var(--text);border-radius:999px;padding:6px 12px}
+.ic{width:44px;height:44px;border-radius:999px;border:0;background:var(--card2);color:var(--text);font:inherit;font-size:18px;cursor:pointer;padding:0;flex:none}
+.machine{display:flex;gap:6px;margin-left:auto;margin-right:12px}
+.head-slot{display:flex;flex-direction:column;align-items:center;min-width:46px;padding:4px 6px;border-radius:10px;color:var(--muted);opacity:.45;border:1px solid var(--line)}
+.head-slot.used{opacity:1;color:var(--text);border-color:var(--tool,#8792a2);background:color-mix(in srgb,var(--tool,#8792a2) 14%,transparent)}
+.head-slot .head-id{font-size:11px;font-weight:700}
+.head-slot .head-lane{font-size:9px;max-width:60px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;opacity:.8}
+.fil{display:flex;gap:12px;background:var(--card);border-radius:18px;padding:10px 12px;flex-wrap:wrap}
+.col{position:relative;display:flex;flex-direction:column;align-items:center;width:112px}
+.slot{width:112px;border-radius:16px;overflow:hidden;background:var(--card2);border:0;padding:0;color:var(--text);font:inherit;cursor:pointer;display:block;position:relative}
+.slot:focus-visible{outline:2px solid var(--lime);outline-offset:2px}
+.mat{height:34px;display:flex;align-items:center;justify-content:center;font-size:13px;font-weight:700}
+.sid{height:44px;display:flex;align-items:center;justify-content:center;gap:6px;font-weight:700;font-size:16px}
+.gr{text-align:center;font-size:12px;color:var(--muted);margin-top:8px}
+.menu{position:absolute;top:calc(100% + 8px);left:0;width:230px;z-index:20;background:#202020;border-radius:16px;padding:8px;box-shadow:0 14px 40px #000a;display:none}
+.menu.open{display:block}
+.menu.right{left:auto;right:0}
+.item{display:flex;align-items:center;gap:10px;width:100%;padding:9px 10px;border-radius:12px;border:0;background:none;color:var(--text);font:inherit;text-align:left;cursor:pointer}
+.item:hover:not(:disabled){background:#2c2c2c}
+.item.cur{background:var(--lime);color:var(--ink)}
+.item.cur small{color:var(--ink)}
+.item:disabled{opacity:.4;cursor:not-allowed;background:transparent!important}
+.item .dot{width:16px;height:16px;border:1px solid #ffffff40;box-shadow:none}
+.item small{margin-left:auto;color:var(--muted);font-size:12px}
+.temps{display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:10px}
+.temps label{display:flex;flex-direction:column;gap:4px;background:var(--card);border-radius:14px;padding:8px 12px;font-size:12px;color:var(--muted)}
+.temps input,.poop input{background:var(--card2);border:1px solid var(--line);border-radius:10px;color:var(--text);padding:8px 10px;font:inherit;font-size:15px;width:100%;outline:none}
+.temps input:focus,.poop input:focus{border-color:var(--lime)}
+.ogroup{display:grid;grid-template-columns:1fr 1fr;gap:8px 14px}
+.osep{height:1px;background:var(--line);margin:12px 0}
+.opt{display:flex;align-items:center;justify-content:space-between;gap:10px;background:var(--card);border-radius:999px;padding:4px 4px 4px 16px;font-size:13px}
+.seg{display:inline-flex;background:var(--card2);border-radius:999px;padding:3px}
+.seg button{background:none;border:0;color:var(--muted);padding:5px 13px;border-radius:999px;font:inherit;font-size:12px;cursor:pointer}
+.seg button.on{background:var(--lime);color:var(--ink);font-weight:700}
+.opt input{width:84px;background:var(--card2);border:1px solid var(--line);border-radius:999px;color:var(--text);padding:6px 10px;font:inherit;font-size:13px;outline:none}
+.opt input:focus{border-color:var(--lime)}
+.notower .note{margin-top:8px;font-size:12px;color:var(--muted)}
+.msgbar{flex:none;padding:0 32px;font-size:12px;line-height:1.5;max-height:96px;overflow-y:auto}
+.msgbar:empty{display:none}
+.msgbar>div{margin-top:6px}
+.bad{color:var(--bad)}.warnmsg{color:var(--warn)}
+.feet{flex:none;display:flex;gap:10px;align-items:center;justify-content:flex-end;padding:16px 32px;border-top:1px solid var(--line);background:var(--bg)}
+.btn{height:44px;padding:0 20px;border-radius:999px;border:1px solid var(--line);background:transparent;color:var(--text);font:inherit;font-weight:600;cursor:pointer}
+.btn.pri{background:var(--lime);border-color:var(--lime);color:var(--ink)}
+.btn:disabled{opacity:.45;cursor:default}
+.sk{background:linear-gradient(90deg,#1b1b1b 25%,#262626 50%,#1b1b1b 75%);background-size:200% 100%;animation:shimmer 1.2s linear infinite;border-radius:14px;margin-bottom:14px}
+.sk-head{height:40px;width:260px;border-radius:10px;margin-bottom:10px}
+.sk-line{height:12px;width:120px;border-radius:6px;margin:22px 0 10px}
+.sk-line.short{width:90px}
+.sk-card{height:104px}.sk-card.small{height:64px}.sk-grid{height:150px}
+@keyframes shimmer{0%{background-position:100% 0}100%{background-position:-100% 0}}
+body.loading .wrap>*:not(#skel){display:none}
+body:not(.loading) #skel{display:none}
+body.loading .feet button{visibility:hidden}
 </style></head><body>
 <div class="wrap">
-<div class="hero"><div class="hero-art"><img id="thumb" hidden alt=""><svg id="hero-tool" viewBox="0 0 80 80" aria-hidden="true"><path d="M22 10h36v12H22z" fill="currentColor" opacity=".32"/><path d="M27 22h26v25l-7 11h-12l-7-11z" fill="none" stroke="currentColor" stroke-width="4" stroke-linejoin="round"/><path d="M34 58h12l-6 14z" fill="currentColor"/><path d="M15 31h8M57 31h8M17 42h7M56 42h7" stroke="currentColor" stroke-width="3" stroke-linecap="round" opacity=".55"/><circle cx="40" cy="34" r="5" fill="currentColor" opacity=".5"/></svg></div><div><div class="eyebrow" id="device"></div><h1 id="name"></h1><div class="dim" id="facts"></div><div class="pill" id="status">Reading the printer...</div></div></div>
-<div id="mapbox" class="card" hidden><div class="section-head"><h2>Filament to lane</h2><div class="machine" id="machine" aria-label="Toolchanger"></div></div><div id="map" class="lane-grid"></div></div>
-<div class="card"><h2>This print only</h2><div id="temperatures" class="tempgrid"></div><div id="options"></div>
-<label id="plate"><input type="checkbox" id="buildplate_check" checked> Build plate check</label>
-<div id="nt" class="notower" hidden title="For prints sliced without a prime tower: after each tool change, the new tool purges this much filament into the bucket."><label><input type="checkbox" id="notower"> Notower: purge into the bucket after each tool change (no prime tower)</label><label class="poop"><input type="number" id="poop" min="0.01" max="100" step="0.01"> g per tool change</label><div class="warn">Needs a poop bucket fitted on the printer; a nozzle brush is recommended.</div></div>
-<label id="tl" hidden><input type="checkbox" id="timelapse"> Timelapse <span class="dim" id="tlnote"></span></label></div>
-<div id="message"></div>
+  <div id="skel" aria-hidden="true">
+    <div class="sk sk-head"></div><div class="sk sk-line"></div>
+    <div class="sk sk-card"></div>
+    <div class="sk sk-line short"></div><div class="sk sk-card small"></div>
+    <div class="sk sk-line short"></div><div class="sk sk-card small"></div>
+    <div class="sk sk-line short"></div><div class="sk sk-grid"></div>
+  </div>
+  <div class="head"><h1>Send print job</h1><div class="sub" id="device">Flashforge · OpenCreator</div></div>
+  <div class="card job"><div class="thumbbox"><img id="thumb" hidden alt=""><span id="thumbph" aria-hidden="true">&#9635;</span></div>
+    <div class="info"><div class="jobname" id="name"></div><div class="chips"><span class="chip" id="facts"></span><span class="chip lime" id="ready">Reading</span></div></div></div>
+
+  <div class="sec"><div class="sechead"><h2>Printer</h2></div>
+    <div class="prow"><div class="pcard"><span class="dot"></span><div><b id="pname">Printer</b><small id="paddr"></small></div><span class="badge" id="pstate">-</span></div>
+    <button class="ic" id="refresh" aria-label="Refresh printer">↻</button></div>
+  </div>
+
+  <div class="sec" id="mapbox"><div class="sechead"><h2>Filaments</h2><div class="machine" id="machine" aria-label="Toolchanger"></div><button class="link" id="auto">Auto match</button></div>
+    <div class="fil" id="fil"></div>
+  </div>
+
+  <div class="sec"><div class="sechead"><h2>Temperatures (°C)</h2></div><div id="temperatures" class="temps"></div></div>
+
+  <div class="sec"><div class="sechead"><h2>This print only</h2></div>
+    <div class="ogroup" id="optA"></div>
+    <div class="osep"></div>
+    <div class="ogroup" id="optB"></div>
+  </div>
 </div>
-<div class="feet"><button id="refresh">Refresh</button><button id="auto">Auto match</button><span class="gap"></span>
-<button id="cancel">Cancel send</button><button id="skip">Send unchanged</button><button id="apply" class="main" disabled>Apply &amp; send</button></div>
+<div class="msgbar" id="message"></div>
+<div class="feet"><button id="skip" class="btn">Send unchanged</button><button id="cancel" class="btn">Cancel</button><button id="apply" class="btn pri" disabled>Send</button></div>
 <script>
-const job=__JOB__;const $=id=>document.getElementById(id);let view=null,mapping={},busy=false;
+document.body.classList.add('loading');
+const job=__JOB__;const $=id=>document.getElementById(id);let view=null,mapping={},busy=false,opts={buildplate_check:true},tempsBuilt=false,ntBuilt=false;
 const send=m=>window.orca.postMessage(m);
 const text=(tag,value,cls)=>{const e=document.createElement(tag);e.textContent=value;if(cls)e.className=cls;return e};
-const dot=c=>{const s=document.createElement('span');s.className='dot';if(/^#?[0-9a-f]{3,8}$/i.test(c||''))s.style.background=c[0]=='#'?c:'#'+c;return s};
-$('name').textContent=job.name;$('device').textContent=job.device||'';
-$('facts').textContent=[job.time,job.tools.map(t=>'T'+t.tool+' '+t.material).join(', ')].filter(Boolean).join(' | ');
-$('hero-tool').toggleAttribute('hidden',!!job.thumbnail);if(job.thumbnail){$('thumb').src='data:image/png;base64,'+job.thumbnail;$('thumb').hidden=false}
-function problems(){const out=[];if(!view)return ['-'];if(view.blocked)out.push(view.blocked);
+function extruderLabel(e){const m=/^extruder(\d+)$/i.exec(e||'');return m?'Extruder '+(+m[1]+1):(e||'Extruder')}
+function rgb(c){let t=(c||'').replace('#','');if(t.length===3)t=t.split('').map(x=>x+x).join('');if(!/^[0-9a-f]{6}$/i.test(t))return null;return[0,2,4].map(i=>parseInt(t.substr(i,2),16))}
+function ink(c){const v=rgb(c);if(!v)return'#fff';return(0.299*v[0]+0.587*v[1]+0.114*v[2])>150?'#141821':'#fff'}
+function sameMat(a,b){const f=s=>(s||'').replace(/[^A-Za-z0-9]/g,'').toUpperCase();return f(a)===f(b)}
+function mismatch(t,l){return !!(l&&l.filled&&!sameMat(t.material,l.material))}
+$('name').textContent=job.name;
+$('facts').textContent=job.time||'';
+if(job.thumbnail){$('thumb').src='data:image/png;base64,'+job.thumbnail;$('thumb').hidden=false;$('thumbph').hidden=true}
+function problems(){const out=[];if(!view)return['-'];if(view.blocked)out.push(view.blocked);
  if(view.afc&&!view.bypass){const seen={};for(const t of job.tools){const n=mapping[t.tool],l=view.lanes.find(x=>x.name==n);
-  if(!l)out.push('T'+t.tool+' has no lane.');else if(!l.filled)out.push('T'+t.tool+': '+n+' has no filament.');
-  else if(seen[n]&&!view.share)out.push(n+' is used twice.');seen[n]=1}}return out}
+  if(!l)out.push('Extruder '+(t.tool+1)+' has no lane.');else if(!l.filled)out.push('Extruder '+(t.tool+1)+': lane '+n+' is empty.');
+  else if(seen[n]&&!view.share)out.push(n+' is assigned twice.');seen[n]=1}}return out}
 function warnings(){const out=[];if(!view||!view.afc||view.bypass)return out;for(const t of job.tools){const l=view.lanes.find(x=>x.name==mapping[t.tool]);
- if(l&&l.material&&t.material&&l.material.replace(/\W/g,'').toUpperCase()!=t.material.replace(/\W/g,'').toUpperCase())out.push('T'+t.tool+' was sliced for '+t.material+', '+l.name+' has '+l.material+'.')}return out}
-function drawMachine(){const box=$('machine');box.textContent='';for(let i=0;i<4;i++){const t=job.tools.find(x=>x.tool===i),l=t&&view.lanes.find(x=>x.name===mapping[i]);
- const slot=text('div','','head-slot'+(t?' used':''));slot.dataset.tool=i;const colour=(t&&(t.colour||(l&&l.colour)))||'#8792a2';slot.style.setProperty('--tool',colour[0]=='#'?colour:'#'+colour);
- slot.innerHTML='<svg viewBox="0 0 44 58" aria-hidden="true"><path d="M9 3h26v9H9z" fill="currentColor" opacity=".3"/><path d="M12 12h20v23l-5 8h-10l-5-8z" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linejoin="round"/><path d="M19 43h6l-3 11z" fill="currentColor"/><path d="M16 21h12M16 27h12" stroke="currentColor" stroke-width="2" opacity=".45"/></svg>';
- const id=text('span','T'+i,'head-id'),lane=text('span',t?(mapping[i]||'unmapped'):'parked','head-lane');slot.append(id,lane);box.append(slot)}}
-function drawMap(){const grid=$('map');grid.textContent='';for(const t of job.tools){const r=text('div','','lane-row');
- const a=text('div','T'+t.tool+' '+t.material,'lane-tool');a.prepend(dot(t.colour));
- const g=text('div',t.grams?t.grams.toFixed(1)+' g':'','grams');
- const arrow=text('span','→','lane-arrow');const c=document.createElement('div'),s=document.createElement('select');s.dataset.tool=t.tool;
- for(const l of view.lanes){const o=document.createElement('option');o.value=l.name;o.textContent=l.name+' ('+l.extruder+') '+(l.filled?l.material||'unset':'empty');s.append(o)}
- s.value=mapping[t.tool]||'';s.onchange=()=>choose(t.tool,s.value);c.append(s);
- const l=view.lanes.find(x=>x.name===mapping[t.tool]);r.append(a,g,arrow,c,dot(l?l.colour:''));grid.append(r)}}
+ if(mismatch(t,l))out.push('Extruder '+(t.tool+1)+' was sliced as '+t.material+', but lane '+l.name+' has '+l.material+'.')}return out}
+function drawMachine(){const box=$('machine');box.textContent='';
+ for(let i=0;i<4;i++){const t=job.tools.find(x=>x.tool===i),l=t&&view.lanes.find(x=>x.name===mapping[i]);
+  const slot=text('div','','head-slot'+(t?' used':''));const colour=(t&&(t.colour||(l&&l.colour)))||'#8792a2';
+  slot.style.setProperty('--tool',colour[0]=='#'?colour:'#'+colour);
+  slot.append(text('span','#'+(i+1),'head-id'),text('span',t?(mapping[i]||'unmapped'):'not used','head-lane'));box.append(slot)}}
+function drawFil(){const box=$('fil');box.textContent='';
+ for(const t of job.tools){const lane=view.lanes.find(x=>x.name==mapping[t.tool]);const col=document.createElement('div');col.className='col';
+  const slot=document.createElement('button');slot.type='button';slot.className='slot';
+  slot.setAttribute('aria-haspopup','listbox');slot.setAttribute('aria-expanded','false');
+  const mat=document.createElement('div');mat.className='mat';mat.textContent=t.material||'-';mat.style.background=t.colour||'#555';mat.style.color=ink(t.colour);
+  const sid=document.createElement('div');sid.className='sid';const laneCol=lane&&lane.filled?lane.colour:'#0b0b0b';
+  sid.style.background=laneCol||'#0b0b0b';sid.style.color=ink(laneCol);sid.textContent=(t.tool+1)+' ⌄';
+  slot.onclick=e=>{e.stopPropagation();toggleMenu(col,slot)};
+  const menu=document.createElement('div');menu.className='menu';menu.setAttribute('role','listbox');
+  for(const l of view.lanes){const b=document.createElement('button');b.type='button';b.className='item'+(l.name==mapping[t.tool]?' cur':'');b.setAttribute('role','option');
+   b.disabled=!l.filled;
+   const d=document.createElement('span');d.className='dot';d.style.background=l.filled?l.colour:'#0b0b0b';
+   b.append(d,text('b',extruderLabel(l.extruder)),text('small',l.filled?(l.material||'no material'):'disabled'));
+   b.onclick=e=>{e.stopPropagation();closeMenus();choose(t.tool,l.name)};menu.append(b)}
+  slot.append(mat,sid);col.append(slot,menu,text('div',t.grams?t.grams.toFixed(1)+' g':'','gr'));box.append(col)}}
+function closeMenus(){document.querySelectorAll('.menu.open').forEach(m=>m.classList.remove('open'));document.querySelectorAll('.slot[aria-expanded=true]').forEach(b=>b.setAttribute('aria-expanded','false'))}
+function toggleMenu(col,slot){const m=col.querySelector('.menu');const was=m.classList.contains('open');closeMenus();if(!was){m.classList.add('open');slot.setAttribute('aria-expanded','true');
+ m.classList.toggle('right',col.getBoundingClientRect().left>document.body.clientWidth/2)}}
+document.addEventListener('click',e=>{if(!e.target.closest('.col'))closeMenus()});
+document.addEventListener('keydown',e=>{if(e.key==='Escape')closeMenus()});
 function choose(tool,lane){if(!view.share)for(const k in mapping)if(k!=tool&&mapping[k]==lane)mapping[k]=mapping[tool];mapping[tool]=lane;draw()}
-function draw(){if(!view)return;$('mapbox').hidden=!view.afc||view.bypass||!job.tools.length;if(!$('mapbox').hidden){drawMap();drawMachine()}
- const bad=problems(),warn=warnings(),m=$('message');m.textContent='';if(bad.length)m.append(text('div',bad.join(' '),'bad'));if(warn.length)m.append(text('div',warn.join(' '),'warn'));
- if(view.printing)m.append(text('div',view.queue_uploads?'The printer is printing. With Upload and Print, Moonraker adds this file to its print queue.':'The printer is printing, and Moonraker has queue_gcode_uploads off, so this file will be stored but not queued or printed.','warn'));
- $('apply').disabled=busy||bad.length>0;for(const id of ['refresh','auto','cancel','skip'])$(id).disabled=busy;
- $('auto').hidden=$('mapbox').hidden}
-function addTemp(box,key,label,value,min,max){const l=document.createElement('label');l.textContent=label+' (°C)';const i=document.createElement('input');i.type='number';i.min=min;i.max=max;i.step=1;i.value=value;i.dataset.temp=key;l.append(i);box.append(l)}
-function load(state){view=state;mapping=Object.assign({},state.mapping);if(state.device)$('device').textContent=state.device;
- $('status').textContent='Printer: '+(state.state||'unknown');const box=$('options');box.textContent='';
- const grid=$('temperatures'),temps=state.temperatures;grid.textContent='';
+function segRow(id,label,on,handler){const row=document.createElement('div');row.className='opt';const l=document.createElement('span');l.textContent=label;
+ const seg=document.createElement('div');seg.className='seg';const yes=document.createElement('button'),no=document.createElement('button');
+ yes.textContent='Yes';no.textContent='No';yes.className=on?'on':'';no.className=on?'':'on';
+ yes.onclick=()=>handler(true);no.onclick=()=>handler(false);seg.append(yes,no);row.append(l,seg);return row}
+function drawOptions(){const a=$('optA'),b=$('optB');a.textContent='';b.textContent='';
+ const put=(box,id,label)=>box.append(segRow(id,label,!!opts[id],v=>{opts[id]=v;draw()}));
+ // what the plugin offers comes from the server, so no switch is shown that it doesn't handle
+ const offered=new Set(view.options.map(o=>o.id));
+ if(offered.has('bed_leveling'))put(a,'bed_leveling','Bed leveling');
+ put(a,'buildplate_check','Build plate check');if(view.timelapse)put(a,'timelapse','Timelapse');
+ for(const o of view.options){if(o.id==='bed_leveling')continue;put(b,o.id,o.label)}
+ drawNotower(b)}
+function drawNotower(box){const n=view.notower;if(!n)return;
+ const row=segRow('notower','Notower (purge into bucket)',!!opts.notower,v=>{opts.notower=v;draw()});
+ row.title='Needs a poop bucket fitted on the printer; a nozzle brush is recommended. For prints without a prime tower.';box.append(row);
+ if(opts.notower){const g=document.createElement('div');g.className='opt';g.append(text('span','Grams per tool change'));
+  const i=document.createElement('input');i.type='number';i.min='0.01';i.max='100';i.step='0.01';i.value=opts.poop;i.id='poop';
+  i.oninput=e=>{opts.poop=Number(e.target.value)};g.append(i);box.append(g)}}
+function addTemp(box,key,label,value,min,max){const l=document.createElement('label');l.textContent=label;const i=document.createElement('input');i.type='number';i.min=min;i.max=max;i.step=1;i.value=value;i.dataset.temp=key;l.append(i);box.append(l)}
+function buildTemps(state){const grid=$('temperatures');grid.textContent='';const temps=state.temperatures;
  addTemp(grid,'bed','Bed',temps.bed,0,120);if(state.chamber)addTemp(grid,'chamber','Chamber',temps.chamber,0,100);
- for(const t of job.tools)addTemp(grid,'hotend'+t.tool,'T'+t.tool+' nozzle',temps.hotends[t.tool],50,320);
- for(const o of state.options){const l=document.createElement('label'),i=document.createElement('input');i.type='checkbox';i.dataset.option=o.id;i.checked=o.on;l.append(i,' '+o.label);box.append(l)}
- const t=state.timelapse;$('tl').hidden=!t;if(t){$('timelapse').checked=t.on;
-  $('tlnote').textContent=!t.enabled||t.mode!='layermacro'?'(ticking this turns on layer timelapse on the printer)':''}
- const n=state.notower;$('nt').hidden=!n;if(n){$('notower').checked=n.on;$('poop').value=n.grams}$('poop').disabled=!$('notower').checked;
- draw()}
-$('notower').onchange=()=>{$('poop').disabled=!$('notower').checked};
-function options(){const out={buildplate_check:$('buildplate_check').checked};document.querySelectorAll('[data-option]').forEach(i=>out[i.dataset.option]=i.checked);return out}
+ for(const t of job.tools)addTemp(grid,'hotend'+t.tool,'Extruder '+(t.tool+1),temps.hotends[t.tool],50,320)}
 function temperatures(){const out={hotends:{}};document.querySelectorAll('[data-temp]').forEach(i=>{const key=i.dataset.temp;if(key.startsWith('hotend'))out.hotends[key.slice(6)]=Number(i.value);else out[key]=Number(i.value)});return out}
-window.orca.onMessage(d=>{busy=false;if(d.kind=='state')load(d);else if(d.kind=='mapping'){mapping=d.mapping;draw()}
- else if(d.kind=='error'){if(!view){$('status').textContent='';}$('message').textContent='';$('message').append(text('div',d.message,'bad'));$('apply').disabled=!view;for(const id of ['refresh','auto','cancel','skip'])$(id).disabled=false}});
-$('refresh').onclick=()=>{busy=true;draw();send({action:'read'})};$('auto').onclick=()=>{send({action:'auto'})};
+function problemsOk(){return problems().length===0}
+function draw(){if(!view)return;$('mapbox').hidden=!view.afc||view.bypass||!job.tools.length;
+ if(!$('mapbox').hidden){drawFil();drawMachine()}
+ $('auto').hidden=$('mapbox').hidden;drawOptions();
+ const bad=problems(),warn=warnings(),m=$('message');m.textContent='';if(bad.length)m.append(text('div',bad.join(' '),'bad'));if(warn.length)m.append(text('div',warn.join(' '),'warnmsg'));
+ if(view.printing)m.append(text('div',view.queue_uploads?'The printer is printing. With Send, Moonraker adds this file to its queue.':'The printer is printing and Moonraker has queue_gcode_uploads off: the file will be saved but not queued.','warnmsg'));
+ $('apply').disabled=busy||bad.length>0;for(const id of['refresh','auto','cancel','skip'])$(id).disabled=busy}
+function stateLabel(st,blocked){const v=(st||'').toLowerCase();
+ if(v==='printing'||v==='paused')return'Busy';if(v==='error')return'Error';
+ if(['standby','ready','idle','complete','cancelled'].includes(v))return blocked?'Not ready':'Ready';
+ return st||'Unknown'}
+function load(state){const first=!view;const before=mapping;view=state;
+ const lanes=new Set(state.lanes.map(l=>l.name));const kept={};
+ if(!first)for(const k in before)if(lanes.has(before[k]))kept[k]=before[k];
+ mapping=Object.assign({},state.mapping,kept);document.body.classList.remove('loading');
+ if(state.device)$('device').textContent=state.device;
+ $('pstate').textContent=stateLabel(state.state,state.blocked);if(state.printer){$('pname').textContent=state.printer.name||'Printer';$('paddr').textContent=state.printer.address||''}
+ if(!('initialized' in opts)){for(const o of state.options)opts[o.id]=o.on;opts.buildplate_check=state.buildplate_check!==false;if(state.timelapse)opts.timelapse=state.timelapse.on;
+  if(state.notower){opts.notower=!!state.notower.on;opts.poop=state.notower.grams}opts.initialized=true}
+ if(!tempsBuilt){buildTemps(state);tempsBuilt=true}
+ $('ready').textContent=state.blocked?'Not ready':'Ready';draw()}
+function options(){const out=Object.assign({},opts);delete out.initialized;delete out.notower;delete out.poop;delete out.timelapse;return out}
+window.orca.onMessage(d=>{if(d.kind=='progress'){$('message').textContent='';$('message').append(text('div',d.message,'warnmsg'));return}busy=false;if(d.kind=='state')load(d);else if(d.kind=='mapping'){mapping=d.mapping;draw()}
+ else if(d.kind=='error'){document.body.classList.remove('loading');$('message').textContent='';$('message').append(text('div',d.message,'bad'));$('apply').disabled=!view;for(const id of['refresh','auto','cancel','skip'])$(id).disabled=false}});
+$('refresh').onclick=()=>{busy=true;draw();send({action:'read'})};$('auto').onclick=()=>send({action:'auto'});
 $('cancel').onclick=()=>send({action:'cancel'});$('skip').onclick=()=>send({action:'skip'});
-$('apply').onclick=()=>{busy=true;draw();send({action:'apply',mapping,options:options(),temperatures:temperatures(),timelapse:view.timelapse?$('timelapse').checked:null,
- notower:view.notower?{on:$('notower').checked,grams:Number($('poop').value)}:null})};
+document.addEventListener('keydown',e=>{if(e.key==='Enter'&&e.target.matches('input[data-temp]'))e.target.blur()});
+$('apply').onclick=()=>{busy=true;draw();send({action:'apply',mapping,options:options(),temperatures:temperatures(),
+ timelapse:view.timelapse?!!opts.timelapse:null,
+ notower:view.notower?{on:!!opts.notower,grams:Number(opts.poop)}:null})};
 send({action:'read'});
-</script></body></html>"""
+</script></body></html>
+"""
 
 
 def page_html(job):
@@ -978,8 +1149,10 @@ def printer_address(config_value):
 class SetupSession:
     """One window: its messages arrive on the UI thread, so printer calls get a thread."""
 
-    def __init__(self, client, job, path):
+    def __init__(self, client, job, path, printer_name=""):
         self.client = client
+        self.printer = {"name": printer_name or "Printer",
+                        "address": re.sub(r"^https?://", "", client.base or "")}
         self.job = job
         self.path = path
         self.window = None
@@ -1010,24 +1183,27 @@ class SetupSession:
             threading.Thread(target=self._work, args=(message,), daemon=True).start()
 
     def _work(self, message):
-        if not self.working.acquire(blocking=False):
-            return
+        self.working.acquire()
         try:
             if message["action"] == "read":
                 self.last_snapshot = self.client.snapshot()
-                self.post(view_state(self.last_snapshot, self.job, self.prefs))
+                self.post(view_state(self.last_snapshot, self.job, self.prefs, self.printer))
             else:
+                self.post({"kind": "progress", "message": "Sending to the printer..."})
                 apply_setup(self.client, self.job, self.path, message)
                 # temperatures are deliberately not remembered: they belong to the
                 # filament and the file, so each send starts from the sliced values
+                saved = message.get("options") or {}
                 remembered = {"timelapse": message.get("timelapse"),
-                              "options": message.get("options") or {},
+                              "options": {k: v for k, v in saved.items() if k != "buildplate_check"},
+                              "buildplate_check": saved.get("buildplate_check", True),
                               "mapping": message.get("mapping") or {}}
                 if message.get("notower") is not None:  # single-tool sends don't offer it
                     remembered["notower"] = message["notower"]
                 self.prefs.save(**remembered)
                 self.finish("continue")
         except (SetupError, OSError, ValueError, KeyError, TypeError) as error:
+            log("send failed: %s" % error)
             self.post({"kind": "error", "message": str(error)})
         finally:
             self.working.release()
@@ -1061,9 +1237,10 @@ if orca is not None:
             try:
                 job = read_job(path, ctx.output_name or "")
                 job["device"] = urllib.parse.urlsplit(address if "://" in address else "http://" + address).hostname or address
-                session = SetupSession(Moonraker(address, str(get("printhost_apikey") or "")), job, path)
+                session = SetupSession(Moonraker(address, str(get("printhost_apikey") or "")), job, path,
+                                       str(get("printer_settings_id") or get("printer_model") or ""))
                 session.window = orca.host.ui.create_window(
-                    html=page_html(job), title="OpenCreator Send", width=860, height=900,
+                    html=page_html(job), title="OpenCreator Send", width=640, height=1080,
                     on_message=session.on_message, on_close=lambda: session.finish(session.result),
                     style=orca.host.ui.WINDOW_MODAL)
             except Exception as error:  # a setup problem must not stop an ordinary send
