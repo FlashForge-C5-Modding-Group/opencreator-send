@@ -29,7 +29,7 @@ To see what it did on a send, read `opencreator_send.log` next to the plugin.
 
 ## How options reach the printer
 
-When an option differs from its switch, the plugin puts a `C5_PRINT_START` line at the top of the file, because an explicit line replaces the one the firmware generates. `start_command` builds it the same way, then adds the options. If `creator5_start_command` in Kalico's `virtual_sdcard.py` changes, change this too; the test below compares them. With no options changed, the file keeps using the firmware's own command.
+When an option differs from its switch, the plugin puts a `C5_PRINT_START` line at the top of the file, because an explicit line replaces the one the firmware generates. `start_command` builds it the same way, then adds the options. If `creator5_start_command` in Kalico's `virtual_sdcard.py` changes, change this too; the test below compares them. The bed leveling checkbox selects a fresh mesh when checked and the saved default mesh when unchecked. Refresh keeps your selection. If a start command is present or needed, the plugin writes that selection explicitly. It also fills in a missing first-layer height from Orca's trailing settings when available. Otherwise, unchanged files keep the firmware's automatic start.
 
 ## Tests
 
