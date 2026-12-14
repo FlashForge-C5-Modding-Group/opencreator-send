@@ -232,6 +232,44 @@ def check_flow(url):
     assert contents(path) == HEADER + FOOTER and not Fake.state["scripts"] and not Fake.state["timelapse_posts"]
     assert set(Fake.state["keys"]) == {"secret"}
 
+    # A matching switch must not leave a conflicting file parameter in force.
+    for enabled in (True, False):
+        Fake.state["objects"]["output_pin bed_leveling"]["value"] = int(enabled)
+        start = "C5_PRINT_START TOOL=1 BED=60 HOTEND=240 FIRST_LAYER_HEIGHT=0.22 BED_LEVELING=%d; note\r\n"
+        explicit = job_file(start % int(not enabled) + FOOTER)
+        selected = dict(same, options={"bed_leveling": enabled})
+        send.apply_setup(client, send.read_job(explicit), explicit, selected)
+        result = contents(explicit).splitlines()[0]
+        assert result.count("BED_LEVELING=") == 1
+        assert result.endswith("FIRST_LAYER_HEIGHT=0.22 BED_LEVELING=%d ; note" % enabled)
+        os.remove(explicit)
+    reset()
+
+    # Orca can put first-layer metadata outside the firmware header window.
+    for key in ("first_layer_height", "initial_layer_print_height"):
+        body = HEADER.replace("; first_layer_height = 0.2\n", "") + "; padding\n" * 7000
+        body += FOOTER + "; %s = 0.240\n" % key
+        trailing = job_file(body)
+        parsed = send.read_job(trailing)
+        assert parsed["first_layer"] == 0.24
+        send.apply_setup(client, parsed, trailing, same)
+        result = contents(trailing)
+        assert result.endswith(body)
+        assert result.count("C5_PRINT_START") == 1
+        assert "FIRST_LAYER_HEIGHT=0.24 BED_LEVELING=1" in result.splitlines()[1]
+        os.remove(trailing)
+
+    # A second start outside the header window must not be sent as well.
+    duplicate = job_file(body + "C5_PRINT_START TOOL=1 HOTEND=240 BED=60\n")
+    original = contents(duplicate)
+    try:
+        send.apply_setup(client, send.read_job(duplicate), duplicate, same)
+        raise AssertionError("duplicate print start accepted")
+    except send.SetupError as error:
+        assert "Multiple print starts" in str(error)
+    assert contents(duplicate) == original
+    os.remove(duplicate)
+
     # options for this print, timelapse added, a swap of lanes
     request = {"mapping": {"1": "lane3", "2": "lane2"},
                "options": {"purge": False, "purge_line": True, "bed_leveling": True, "buildplate_check": False},
@@ -244,7 +282,7 @@ def check_flow(url):
     for part in ("PURGE=0", "BUILDPLATE_CHECK=0", "USED_TOOLS=1,2", "MATERIAL1=PETG",
                  "BED=65", "CHAMBER=50", "HOTEND1=245", "HOTEND2=235"):
         assert part in lines[1], part
-    assert "PURGE_LINE" not in lines[1] and "BED_LEVELING" not in lines[1]
+    assert "PURGE_LINE" not in lines[1] and "BED_LEVELING=1" in lines[1]
     assert text.count(send.FRAME_COMMAND + "\n;LAYER_CHANGE") == 2
     assert Fake.state["timelapse_posts"] == ["enabled=True&mode=layermacro"]
     assert Fake.state["objects"]["AFC_lane lane3"]["map"] == ["T1"] and Fake.state["objects"]["AFC_lane lane2"]["map"] == ["T2"]
