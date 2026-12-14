@@ -38,6 +38,8 @@ OPTIONS = (
     ("purge_line", "PURGE_LINE", "Purge line"),
     ("purge_line_all_tools", "PURGE_LINE_ALL_TOOLS", "Purge line for every tool"),
     ("bed_leveling", "BED_LEVELING", "Bed leveling"),
+    ("purge_wipe", "PURGE_WIPE", "Purge wipe"),
+    ("runout_delay", "RUNOUT_DELAY", "Print past the runout sensor"),
     ("host_pressure_advance", "HOST_PRESSURE_ADVANCE", "Host pressure advance"),
 )
 BUSY_STATES = {"printing", "paused"}
