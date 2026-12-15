@@ -918,7 +918,7 @@ body{margin:0;padding:0;font:14px/1.45 "Outfit",system-ui,-apple-system,"Segoe U
 .mat{height:34px;display:flex;align-items:center;justify-content:center;font-size:13px;font-weight:700}
 .sid{height:44px;display:flex;align-items:center;justify-content:center;gap:6px;font-weight:700;font-size:16px}
 .gr{text-align:center;font-size:12px;color:var(--muted);margin-top:8px}
-.menu{position:absolute;top:calc(100% + 8px);left:0;width:230px;z-index:20;background:#202020;border-radius:16px;padding:8px;box-shadow:0 14px 40px #000a;display:none}
+.menu{position:absolute;top:calc(100% + 8px);left:0;width:230px;max-height:300px;overflow-y:auto;z-index:20;background:#202020;border-radius:16px;padding:8px;box-shadow:0 14px 40px #000a;display:none}
 .menu.open{display:block}
 .menu.right{left:auto;right:0}
 .item{display:flex;align-items:center;gap:10px;width:100%;padding:9px 10px;border-radius:12px;border:0;background:none;color:var(--text);font:inherit;text-align:left;cursor:pointer}
@@ -1220,7 +1220,7 @@ if orca is not None:
                 session = SetupSession(Moonraker(address, str(get("printhost_apikey") or "")), job, path,
                                        str(get("printer_settings_id") or get("printer_model") or ""))
                 session.window = orca.host.ui.create_window(
-                    html=page_html(job), title="OpenCreator Send", width=640, height=1080,
+                    html=page_html(job), title="OpenCreator Send", width=640, height=760,
                     on_message=session.on_message, on_close=lambda: session.finish(session.result),
                     style=orca.host.ui.WINDOW_MODAL)
             except Exception as error:  # a setup problem must not stop an ordinary send
