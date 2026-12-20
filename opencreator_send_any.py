@@ -1546,10 +1546,13 @@ function load(state){view=state;mapping=Object.assign({},state.mapping);
  if(n){$('poop').value=n.grams;
   // the switch sits in the row and the gram figure is set in Print options, so the small
   // line under the label follows the input as it is typed rather than showing the old value
-  const gram=text('span',poopNote(),'note');
+  const gram=text('span','','note');
   quick.append(chip(tick('notower',n.on),'Notower',gram,'Notower \u2014 purge per tool change'));
-  const sync=()=>{$('poop').disabled=!$('notower').checked;gram.textContent=poopNote()};
-  $('notower').onchange=sync;$('poop').oninput=()=>gram.textContent=poopNote();$('poop').disabled=!n.on}
+  // once it is on, say where the figure is set: the input lives in the sheet, not the row
+  const tell=()=>{gram.textContent=poopNote()+($('notower').checked?' \u00b7 configurable in Print options':'')};
+  // the grams stay editable with the switch off: the switch sits behind the sheet, so a
+  // field that only unlocked when it was ticked read as one that can't be set
+  $('notower').onchange=tell;$('poop').oninput=tell;tell()}
  const more=text('button','','more');more.id='more';
  const count=text('span','','count');
  // the bed is one number for the whole plate, so it reads well on the button; the
