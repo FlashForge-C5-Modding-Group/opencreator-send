@@ -1185,6 +1185,8 @@ select:focus,input:focus{border-color:var(--orca-accent,#5865e8);box-shadow:0 0 
    you reach for, not a trailing afterthought. */
 .quick{display:flex;flex-direction:column;gap:10px;align-items:stretch;margin-top:14px;padding-top:14px;border-top:1px solid color-mix(in srgb,currentColor 9%,transparent)}
 .quick .gap{flex:1}
+/* hangs under the Notower switch, out of the flow, so Print options stays where it is */
+.chip.nt{position:relative}.chip .ntwarn{position:absolute;top:100%;right:0;max-width:100%;width:max-content;margin-top:3px;font-size:10.5px;font-weight:600;line-height:1.3;text-align:right;pointer-events:none}
 /* equal cells, so four switches read as one list rather than four pills of random
    length: the labels line up and the whole row is one glance */
 .switches{display:grid;grid-template-columns:repeat(auto-fit,minmax(136px,1fr));gap:8px}
@@ -1291,7 +1293,7 @@ button.main:disabled{opacity:.45;box-shadow:none}button:disabled{opacity:.45;cur
  <div class="group"><h2>Start options</h2><div id="options"></div>
  <div class="opt-row"><label id="plate" data-help="Won't start if the plate isn't on the bed."><input type="checkbox" id="buildplate_check" checked> Build plate check</label></div></div>
  <div class="group" id="nt" hidden><h2>Notower</h2>
-  <div class="notower"><label class="poop"><input type="number" id="poop" min="0.01" max="100" step="0.01"> g per tool change</label><div class="warn">Needs a poop bucket fitted on the printer; a nozzle brush is recommended.</div></div></div>
+  <div class="notower"><label class="poop"><input type="number" id="poop" min="0.01" max="100" step="0.01"> g per tool change</label><div class="warn">Needs a poop bucket fitted on the printer; a nozzle wiper is recommended.</div></div></div>
  <div class="sheet-foot"><button id="done" class="main">Done</button></div>
 </div></div>
 <div class="wrap" style="flex:0;padding-top:0">
@@ -1547,9 +1549,13 @@ function load(state){view=state;mapping=Object.assign({},state.mapping);
   // the switch sits in the row and the gram figure is set in Print options, so the small
   // line under the label follows the input as it is typed rather than showing the old value
   const gram=text('span','','note');
-  quick.append(chip(tick('notower',n.on),'Notower',gram,'Notower \u2014 purge per tool change'));
-  // once it is on, say where the figure is set: the input lives in the sheet, not the row
-  const tell=()=>{gram.textContent=poopNote()+($('notower').checked?' \u00b7 configurable in Print options':'')};
+  const nt=chip(tick('notower',n.on),'Notower',gram,'Notower \u2014 purge per tool change');
+  const warn=text('span','\u25b2 Needs a poop bucket; nozzle wiper recommended','warn ntwarn');
+  nt.classList.add('nt');nt.append(warn);quick.append(nt);
+  // once it is on, say where the figure is set: the input lives in the sheet, not the row;
+  // the bucket warning hangs under the switch, where it is seen without opening the sheet
+  const tell=()=>{const on=$('notower').checked;warn.hidden=!on;
+   gram.textContent=poopNote()+(on?' \u00b7 configurable in Print options':'')};
   // the grams stay editable with the switch off: the switch sits behind the sheet, so a
   // field that only unlocked when it was ticked read as one that can't be set
   $('notower').onchange=tell;$('poop').oninput=tell;tell()}
