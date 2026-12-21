@@ -36,6 +36,7 @@ FOOTER = """; filament used [mm] = 0.00,120.00,50.00
 DENSITY = "; filament_density = 1.24,1.27,1.1\n"
 RETRACTS = ("; filament_retract_length_toolchange = nil,nil,2.5\n"
             "; retract_length_toolchange = 3,3,3,3\n")
+FLOWS = "; filament_max_volumetric_speed = 15,12,3.5\n"
 # Six filament slots; only slot 5 prints, on tool 2 (filament_nozzle_map is
 # 0-based, filament_map 1-based)
 MAPPED = """; filament used [mm] = 0,0,0,0,0,300
@@ -198,6 +199,13 @@ def check_job():
     assert send.start_command("; poop=0.05\n" + HEADER, FOOTER + DENSITY + RETRACTS).endswith(
         " DENSITY1=1.27 DENSITY2=1.1 RETRACT1=3 RETRACT2=2.5 POOP=0.05")
     assert "RETRACT" not in send.start_command(HEADER, FOOTER + RETRACTS)
+    # the filament's volumetric speed limit per used tool, for the notower purge
+    assert send.start_command("; poop=0.05\n" + HEADER, FOOTER + DENSITY + RETRACTS + FLOWS).endswith(
+        " DENSITY1=1.27 DENSITY2=1.1 RETRACT1=3 RETRACT2=2.5 FLOW1=12 FLOW2=3.5 POOP=0.05")
+    assert "FLOW1" not in send.start_command(HEADER, FOOTER + FLOWS)
+    assert "FLOW" not in send.start_command("; poop=0.05\n" + HEADER, FOOTER + DENSITY + "; filament_max_volumetric_speed = nil,nil,nil\n")
+    flow_mapped = send.start_command("; poop=1\nM190 S100\n", MAPPED + "; filament_max_volumetric_speed = 1,2,3,4,5,6.5\n")
+    assert " FLOW2=6.5 POOP=1" in flow_mapped and "FLOW5" not in flow_mapped, flow_mapped
     mapped = job_file("M190 S100\n" + MAPPED)
     job = send.read_job(mapped)
     assert job["tools"] == [{"tool": 2, "material": "ASA", "colour": "#CC3333", "grams": 9.5}], job["tools"]

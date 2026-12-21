@@ -290,14 +290,16 @@ def file_poop(*sources):
 
 
 def notower_parameters(grams, tools, *sources):
-    """The DENSITY<n>=... RETRACT<n>=... POOP=<grams> tail of C5_PRINT_START for a
-    notower print."""
+    """The DENSITY<n>=... RETRACT<n>=... FLOW<n>=... POOP=<grams> tail of C5_PRINT_START
+    for a notower print."""
     density = _slot_list(r"filament_density", *sources)
     _, slots = _tool_slots(*sources)
     parameters = {"DENSITY%d" % index: _tool_value(density, slots, index) for index in tools
                   if _tool_value(density, slots, index) > 0}
     for index, value in sorted(toolchange_retracts(tools, slots, *sources).items()):
         parameters["RETRACT%d" % index] = value
+    for index, value in sorted(volumetric_speeds(tools, slots, *sources).items()):
+        parameters["FLOW%d" % index] = value
     parameters["POOP"] = grams
     return parameters
 
@@ -317,6 +319,15 @@ def toolchange_retracts(tools, slots, *sources):
         if value > 0:
             retracts[index] = value
     return retracts
+
+
+def volumetric_speeds(tools, slots, *sources):
+    """Each used tool's filament volumetric speed limit in mm3/s (the slicer's
+    filament_max_volumetric_speed): notower purges at it, so the purge never asks for
+    more than the filament was set up to melt."""
+    limits = _slot_list(r"filament_max_volumetric_speed", *sources)
+    return {index: _tool_value(limits, slots, index) for index in tools
+            if _tool_value(limits, slots, index) > 0}
 
 
 def notower_grams(job, requested):
