@@ -126,8 +126,8 @@ def reset():
             "AFC": {"lanes": ["lane1", "lane2", "lane3", "lane4"], "error_state": False,
                     "bypass_state": False, "multiple_tool_mapping": False},
             "AFC_lane lane1": lane("lane1", "extruder0", "PLA", "#FF0000", 0),
-            "AFC_lane lane2": lane("lane2", "extruder1", "PLA+", "#0000FF", 1),
-            "AFC_lane lane3": lane("lane3", "extruder2", "PETG", "#00FF00", 2),
+            "AFC_lane lane2": lane("lane2", "extruder1", "PLA+", "#0000FF", 2),
+            "AFC_lane lane3": lane("lane3", "extruder2", "PETG", "#00FF00", 1),
             "AFC_lane lane4": lane("lane4", "extruder3", "ABS", "#000000", 3, filled=False),
             "output_pin purge": {"value": 1.0},
             "output_pin purge_line": {"value": 1.0}, "output_pin bed_leveling": {"value": 1.0},
@@ -271,7 +271,7 @@ def check_flow(url):
     os.remove(duplicate)
 
     # options for this print, timelapse added, a swap of lanes
-    request = {"mapping": {"1": "lane3", "2": "lane2"},
+    request = {"mapping": {"1": "lane3", "2": "lane1"},
                "options": {"purge": False, "purge_line": True, "bed_leveling": True, "buildplate_check": False},
                "temperatures": {"bed": 65, "chamber": 50, "hotends": {"1": 245, "2": 235}},
                "timelapse": True}
@@ -285,7 +285,7 @@ def check_flow(url):
     assert "PURGE_LINE" not in lines[1] and "BED_LEVELING=1" in lines[1]
     assert text.count(send.FRAME_COMMAND + "\n;LAYER_CHANGE") == 2
     assert Fake.state["timelapse_posts"] == ["enabled=True&mode=layermacro"]
-    assert Fake.state["objects"]["AFC_lane lane3"]["map"] == ["T1"] and Fake.state["objects"]["AFC_lane lane2"]["map"] == ["T2"]
+    assert Fake.state["objects"]["AFC_lane lane3"]["map"] == ["T1"] and Fake.state["objects"]["AFC_lane lane1"]["map"] == ["T2"]
     # switches on the printer were left alone
     assert not any("SET_PIN" in s for s in Fake.state["scripts"])
     os.remove(path)
@@ -316,13 +316,16 @@ def check_flow(url):
         ("macro running", lambda o: o["idle_timeout"].update(state="Printing"), None),
         ("afc error", lambda o: o["AFC"].update(error_state=True), None),
         ("empty lane", lambda o: None, {"1": "lane4", "2": "lane2"}),
+        # one lane for both tools: these two are also different polymers, since the
+        # plate has no two tools sliced for the same one
         ("shared lane", lambda o: None, {"1": "lane2", "2": "lane2"}),
+        ("wrong polymer", lambda o: None, {"1": "lane2", "2": "lane1"}),
     ]:
         reset()
         path = job_file()
         job = send.read_job(path)
         change(Fake.state["objects"])
-        mapping = request_map or {"1": "lane2", "2": "lane3"}
+        mapping = request_map or {"1": "lane3", "2": "lane2"}
         try:
             send.apply_setup(client, job, path, {"mapping": mapping, "options": {"purge": False}, "timelapse": True})
             raise AssertionError("not refused: " + name)
@@ -352,7 +355,8 @@ def check_flow(url):
     path = job_file()
     job = send.read_job(path)
     try:
-        send.apply_setup(client, job, path, {"mapping": {"1": "lane3", "2": "lane2"}, "options": {"purge": False}})
+        # a mapping the printer has to be asked to change, so there is a SET_MAP to ignore
+        send.apply_setup(client, job, path, {"mapping": {"1": "lane3", "2": "lane1"}, "options": {"purge": False}})
         raise AssertionError("not noticed")
     except send.SetupError as error:
         assert "mapping" in str(error)
@@ -364,6 +368,40 @@ def check_flow(url):
     path = job_file()
     job = send.read_job(path)
     assert send.auto_mapping(client.snapshot(), job["tools"]) == {"1": "lane3", "2": "lane2"}
+    # two lanes that suit a tool equally well: the tie goes to the last-used lane
+    snap = client.snapshot()
+    snap["lanes"].append(dict(snap["lanes"][2], name="lane5", maps=[]))
+    assert send.auto_mapping(snap, job["tools"])["1"] == "lane3"
+    assert send.auto_mapping(snap, job["tools"], {"1": "lane5"})["1"] == "lane5"
+    # with its own material gone, a tool takes the nearest polymer, not the nearest
+    # colour: T2 (PLA+) leaves the blue PETG lane for the red PLA one
+    swap = client.snapshot()
+    swap["lanes"][1]["material"] = "PETG"
+    assert send.auto_mapping(swap, job["tools"]) == {"1": "lane3", "2": "lane1"}
+    # every tool gets its own lane unless the printer allows sharing one
+    assert len(set(send.auto_mapping(swap, job["tools"]).values())) == len(job["tools"])
+    # a material always outranks a colour, however far apart the colours look
+    off = client.snapshot()
+    off["lanes"][2]["colour"] = "#000000"
+    assert send.auto_mapping(off, job["tools"])["1"] == "lane3"
+    # a lane Spoolman says is nearly empty loses to one that can finish the tool
+    short = client.snapshot()
+    short["lanes"][2]["weight"] = 0.5
+    short["lanes"][0]["material"] = "PETG"
+    assert send.auto_mapping(short, job["tools"])["1"] == "lane1"
+    # A plate can be sliced with more filaments than the printer has loaded heads. The
+    # tools that cannot be placed get no lane, rather than keeping the printer's current
+    # map and colliding with a lane another tool was just given.
+    many = client.snapshot()
+    crowd = [dict(t, tool=n, colour=c) for n, (t, c) in enumerate(
+        [(job["tools"][0], "#ff0000"), (job["tools"][0], "#00ff00"),
+         (job["tools"][0], "#0000ff"), (job["tools"][0], "#111111"),
+         (job["tools"][0], "#ffd600")])]
+    crowded = send.auto_mapping(many, crowd)
+    placed = [name for name in crowded.values() if name]
+    fits = [l for l in many["lanes"] if l["filled"] and not send.material_clash(crowd[0], l)]
+    assert len(placed) == len(set(placed)) == len(fits)
+    assert sum(1 for name in crowded.values() if name is None) == len(crowd) - len(placed)
     os.remove(path)
 
     # notower: one poop line on top, replacing the file's own, and the start line carries it
@@ -431,11 +469,15 @@ def check_session(url):
     session = send.SetupSession(send.Moonraker(url), send.read_job(path), path)
     session.window = Window()
     session._work({"action": "read"})
-    assert posts[-1]["kind"] == "state" and posts[-1]["mapping"] == {"1": "lane2", "2": "lane3"}
+    # the window opens auto matched, not on the printer's current map
+    assert posts[-1]["kind"] == "state" and posts[-1]["mapping"] == {"1": "lane3", "2": "lane2"}
+    assert posts[-1]["fit"]["1"]["lane3"] == {"material": 0, "colour": 0.0, "short": False, "block": False}
+    # PLA+ in lane2 cannot print a PETG tool, and the window is told so it can refuse the pick
+    assert posts[-1]["fit"]["1"]["lane2"]["block"] and not posts[-1]["fit"]["2"]["lane1"]["block"]
     assert [o["id"] for o in posts[-1]["options"]] == ["purge", "purge_line", "bed_leveling"]
     assert posts[-1]["notower"] == {"on": False, "grams": send.POOP_GRAMS}
     Fake.state["objects"]["print_stats"]["state"] = "printing"
-    session._work({"action": "apply", "mapping": {"1": "lane2", "2": "lane3"}, "options": {}})
+    session._work({"action": "apply", "mapping": {"1": "lane3", "2": "lane2"}, "options": {}})
     assert posts[-1]["kind"] == "error" and not session.done.is_set()
     Fake.state["objects"]["print_stats"]["state"] = "standby"
     session._work({"action": "apply", "mapping": {"1": "lane3", "2": "lane2"}, "options": {},
@@ -443,7 +485,7 @@ def check_session(url):
                    "notower": {"on": True, "grams": 1.5}})
     assert session.done.is_set() and session.result == "continue"
     assert contents(path).startswith("; poop=1.5\n")
-    reset()  # saved choices, not the printer's current map, must drive the next window
+    reset()  # the next window auto matches again, and the saved choices survive it
     remembered = send.SetupSession(send.Moonraker(url), send.read_job(path), path)
     remembered.window = Window()
     remembered._work({"action": "read"})
