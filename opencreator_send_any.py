@@ -381,10 +381,12 @@ def temperature_overrides(job, requested):
 
 
 def with_parameters(command, overrides):
+    command, separator, comment = command.partition(";")
+    command = command.rstrip()
     for name, value in overrides.items():
         command = re.sub(r"\s+" + name + r"=\S+", "", command, flags=re.I)
         command += " %s=%s" % (name, ("%g" % value) if isinstance(value, (int, float)) else value)
-    return command
+    return command + (" ;" + comment if separator else "")
 
 
 def read_ends(path):
@@ -481,11 +483,23 @@ def read_job(path, name=""):
     } for tool, slots in sorted(by_tool.items())]
     header, footer = read_ends(path)
     explicit = re.search(r"^\s*(C5_PRINT_START\b[^\r\n]*)", header, re.I | re.M)
-    command = explicit.group(1) if explicit else start_command(header, footer)
+    command = explicit.group(1).split(";", 1)[0] if explicit else start_command(header, footer)
+    # Orca can put the height only in the trailing settings, beyond the
+    # firmware's header window. Preserve a height already set by the slicer.
+    height = re.search(r"(?:^|\s)FIRST_LAYER_HEIGHT=(\S+)", command, re.I)
+    first_layer = None
+    for value in (height[1] if height else "", stats.get("first_layer_height", ""),
+                  stats.get("initial_layer_print_height", "")):
+        if re.fullmatch(r"[0-9]*\.?[0-9]+", value) and 0 < float(value) <= 2:
+            first_layer = float(value)
+            break
     return {
         "name": name or os.path.basename(path),
         "tools": tools,
         "temperatures": job_temperatures(command, tools),
+        "explicit_start": bool(explicit),
+        "first_layer": first_layer,
+        "missing_height": not height and first_layer is not None,
         "time": stats.get("estimated printing time (normal mode)") or stats.get("model printing time") or "",
         "thumbnail": thumbnail,
         "has_frames": has_frames,
@@ -520,6 +534,8 @@ def rewrite_job(source, target, overrides, timelapse, poop=None):
         mark = b";LAYER_CHANGE" if re.search(rb"^;\s*LAYER_CHANGE\s*$", _all_marks(source), re.M) else b"; CHANGE_LAYER"
     edit_start = bool(start_overrides and explicit)
     old_poop = re.compile(POOP_LINE.pattern.encode(), re.I) if poop is not None else None
+    start_pattern = re.compile(rb"^C5_PRINT_START\b", re.I)
+    start_seen = bool(overrides and not explicit)
     with open(source, "rb") as reader, open(target, "wb") as writer:
         if prefix:
             writer.write(prefix.encode())
@@ -527,7 +543,11 @@ def rewrite_job(source, target, overrides, timelapse, poop=None):
             stripped = line.strip()
             if old_poop and old_poop.match(line.rstrip(b"\r\n")):
                 continue
-            if edit_start and re.match(rb"^C5_PRINT_START\b", stripped, re.I):
+            if start_pattern.match(stripped):
+                if start_seen:
+                    raise SetupError("Multiple print starts detected. Check the start G-code before sending.")
+                start_seen = True
+            if edit_start and start_seen:
                 edit_start = False
                 ending = line[len(line.rstrip(b"\r\n")):]
                 line = with_parameters(stripped.decode("utf-8", "replace"), start_overrides).encode() + ending
@@ -927,8 +947,18 @@ def apply_setup(client, job, path, request):
     lines, errors = plan_mapping(snap, tools, mapping)
     if errors:
         raise SetupError(" ".join(errors))
-    overrides = job_overrides(snap, request.get("options") or {})
+    options = request.get("options") or {}
+    overrides = job_overrides(snap, options)
     overrides.update(temperature_overrides(job, request.get("temperatures")))
+    if "bed_leveling" in options:
+        if "bed_leveling" not in snap["switches"] or type(options["bed_leveling"]) is not bool:
+            raise SetupError("Bed leveling is unavailable. Refresh and check the selection.")
+        # A file parameter takes precedence over the printer switch. Keep the
+        # firmware's automatic start when no rewrite is needed.
+        if job.get("missing_height"):
+            overrides["FIRST_LAYER_HEIGHT"] = job["first_layer"]
+        if overrides or job.get("explicit_start"):
+            overrides["BED_LEVELING"] = int(options["bed_leveling"])
     poop = notower_grams(job, request.get("notower"))
     wanted = request.get("timelapse")
     timelapse = None
@@ -980,7 +1010,7 @@ def view_state(snap, job, prefs=None):
         if switch in snap["switches"]:
             on = saved_options.get(switch, snap["switches"][switch])
             options.append({"id": switch, "label": label, "help": help_text,
-                            "on": bool(on)})
+                            "on": bool(on), "printer": snap["switches"][switch]})
     timelapse_state = None
     if settings is not None:
         on = bool(job["has_frames"] and settings.get("enabled"))
@@ -1531,7 +1561,9 @@ function drawLive(){const j=(view&&view.job)||{},on=!!j.state&&['printing','paus
 $('hold').onclick=()=>{armed=false;busy=true;draw();send({action:'control',control:view.job.state=='paused'?'resume':'pause'})};
 $('stop').onclick=()=>{if(!armed){armed=true;drawLive();return}armed=false;busy=true;draw();send({action:'control',control:'cancel'})};
 function addTemp(box,key,label,value,min,max){const l=document.createElement('label');l.textContent=label+' (\u00b0C)';const i=document.createElement('input');i.type='number';i.min=min;i.max=max;i.step=1;i.value=value;i.dataset.temp=key;l.append(i);box.append(l)}
-function load(state){view=state;mapping=Object.assign({},state.mapping);
+function load(state){
+ const old=document.querySelector('[data-option="bed_leveling"]');const prev=old?old.checked:undefined;
+ view=state;mapping=Object.assign({},state.mapping);
  // the name is the Orca preset's, set before the printer was even asked, so there is
  // nothing to put here when the state arrives
  const pill=$('status');pill.textContent=state.blocked?(state.printing?'Printing':'Not ready'):'Ready';
@@ -1540,9 +1572,20 @@ function load(state){view=state;mapping=Object.assign({},state.mapping);
  const grid=$('temperatures'),temps=state.temperatures;grid.textContent='';
  addTemp(grid,'bed','Bed',temps.bed,0,120);if(state.chamber)addTemp(grid,'chamber','Chamber',temps.chamber,0,100);
  for(const t of job.tools)addTemp(grid,'hotend'+t.tool,'T'+t.tool+' nozzle',temps.hotends[t.tool],50,320);
- for(const o of state.options){const i=document.createElement('input');i.type='checkbox';i.dataset.option=o.id;i.checked=o.on;
-  if(QUICK.includes(o.id))quick.append(chip(i,SHORT[o.id]||o.label,'',o.help||o.label));
-  else{const wrap=text('div','','opt-row'+(SUB[o.id]?' sub':''));
+ for(const o of state.options){const i=document.createElement('input');i.type='checkbox';i.dataset.option=o.id;
+  i.checked=o.id==='bed_leveling'&&prev!==undefined?prev:o.on;
+  if(QUICK.includes(o.id)){
+   if(o.id==='bed_leveling'){
+    const info=text('span','','note');info.setAttribute('aria-live','polite');
+    const c=chip(i,SHORT[o.id]||o.label,info,o.help||o.label);
+    const explain=()=>{const t=(i.checked?'Probe a fresh mesh':'Use the saved default mesh if available')+
+     (job.first_layer?' \u00b7 First layer '+job.first_layer+' mm':' \u00b7 First layer unspecified')+
+     (i.checked!==o.printer?' \u00b7 Overrides printer setting':'');
+     info.textContent=t;c.title=(o.help?o.help+'. ':'')+t};
+    i.addEventListener('change',explain);explain();
+    quick.append(c);
+   }else quick.append(chip(i,SHORT[o.id]||o.label,'',o.help||o.label));
+  }else{const wrap=text('div','','opt-row'+(SUB[o.id]?' sub':''));
    const l=document.createElement('label');l.append(i,' '+o.label);
    if(o.help)l.dataset.help=o.help;
    wrap.append(l);box.append(wrap)}}
